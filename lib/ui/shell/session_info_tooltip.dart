@@ -127,6 +127,9 @@ class SessionInfoTooltip extends ConsumerWidget {
         // 마우스 hover로만 보인다. 터치의 길게 누르기는 행 드래그·메뉴가 쓴다.
         triggerMode: TooltipTriggerMode.manual,
         preferBelow: preferBelow,
+        // richMessage 기본값은 마우스를 받는다. 아래 행으로 옮겨 클릭해도
+        // 정보 풍선이 세션 선택이나 드래그를 가로채지 않게 한다.
+        ignorePointer: true,
         richMessage: _message(lines),
         child: child,
       ),

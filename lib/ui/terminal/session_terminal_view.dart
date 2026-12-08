@@ -110,6 +110,8 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
   // 브리지가 켜져 있으면 한글 조합은 EditableText를 거치지 않으므로 기존
   // [_composing] 경로와 분리해 둔다.
   final _nativeComposing = ValueNotifier<String?>(null);
+  // 폴백이 실행되기 전에 시작하고 끝난 조합도 해당 키를 소비한 것이다.
+  int _nativeHangulRevision = 0;
   // 조합 꼬리가 화면에 있는 동안 출력이 커서를 옮기면(늦게 도착한 에코 등)
   // 다음 키 입력을 기다리지 않고 오버레이를 다시 배치하라는 신호.
   final _imeOverlayRefresh = _ChangeBridge();
@@ -139,6 +141,14 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
   String _lastClearedImeText = '';
   DateTime? _lastClearedImeTextAt;
   String _sentTextInputPrefix = '';
+  // 직전 편집값에서 조합 중인 꼬리가 시작된 위치. 유휴 전송으로 원격에
+  // 보낸 꼬리와 실제로 입력기가 확정한 앞부분을 구분한다.
+  int? _imeTailStart;
+  // 즉시 clear 플랫폼(macOS 등)에서 마지막 clear 직전 버퍼에 있던(=이미 보낸)
+  // 텍스트. clear가 플랫폼에 닿기 전에 다음 insertText가 그 뒤에 붙어 오면
+  // 이 prefix를 복원해 같은 글자를 다시 보내지 않는다.
+  String _unlandedClearText = '';
+  DateTime? _unlandedClearAt;
   // Android에서 한글 뒤의 '/' 등 확정 경계는 전송만 한다. 편집값까지
   // 초기화하면 이어지는 한글 입력의 IME 문맥이 끊길 수 있다.
   bool _retainsAndroidImeContext = false;
@@ -149,7 +159,7 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
   // 마지막 하드웨어 키 입력 후 [_deferredClearKeyQuietWindow] 동안 살아 있는
   // 타이머. 활성이면 그 키의 IME 조합 갱신이 아직 도착 중일 수 있다.
   Timer? _hardwareKeyQuietTimer;
-  final Set<Timer> _pendingHardwareTextInput = {};
+  final Map<Timer, VoidCallback> _pendingHardwareTextInput = {};
   Timer? _imeIdleCommitTimer;
   Timer? _imeBufferClearTimer;
   Timer? _selectionCopyTimer;
@@ -489,6 +499,7 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
   // 확실히 잡되 사용자의 빠른 반복 입력('dd', 'aa' 등)은 살리도록 짧게 잡는다.
   // (증상: 빠르게 치면 몇몇 글자 누락, 천천히 치면 정상 — 이슈 #2)
   static const _hardwareTextDedupWindow = Duration(milliseconds: 200);
+  static const _unlandedClearWindow = Duration(milliseconds: 500);
   // 하드웨어 키 폴백 대기. IME 채널이 살아 있으면 같은 키의 텍스트가 이 전에
   // 도착해 폴백은 발동하지 않으므로, 이 값은 타이핑 지연이 아니라 "IME 조합
   // 갱신을 얼마나 기다려 줄지"다. 예전 24ms는 세션 수십 개로 프레임이 밀리면
@@ -921,6 +932,7 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
       _updateNativeImeCaretRect();
     } else {
       _cancelPendingHardwareTextInput();
+      _nativeComposing.value = null;
       TerminalNativeIme.instance.detach(this);
       // 세션 전환·대화상자 등으로 입력 소유권을 잃으면 예측을 남기지 않는다.
       _pendingEcho.reset();
@@ -942,10 +954,13 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
 
   @override
   void handleNativeImeComposing(String text) {
-    if (!mounted) return;
+    if (!mounted || !_inputFocusNode.hasFocus) return;
     _traceInput('nativeIme composing "$text"');
     final normalized = text.isEmpty ? null : text;
     if (normalized != null) {
+      if (_isHangulSyllableOrJamo(normalized.runes.first)) {
+        _nativeHangulRevision++;
+      }
       _retractUnconfirmedHardwareText(normalized);
       _updateNativeImeCaretRect();
     }
@@ -1379,6 +1394,16 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     final value = _logicalInputValue();
     final text = value.text;
     _traceInput('textCommit candidate ${_describeEditingValue(value)}');
+    if (_restartedHangulComposition(text)) {
+      // 빈 값 뒤 이전 문맥이 다시 붙어 올 경우에는 이미 보낸 부분을
+      // 한 번만 인정한다. 새 조합으로 바로 넘어갔다면 새로 추적한다.
+      _traceInput('textCommit restart Hangul context');
+      if (text.isEmpty) _rememberClearedPrefix(_sentTextInputPrefix);
+      _sentTextInputPrefix = '';
+      _lastClearedImeText = '';
+      _lastClearedImeTextAt = null;
+    }
+    _imeTailStart = null;
     if (text.isEmpty) {
       // 데스크톱의 지연 clear와 Android의 문맥 보존에서는 버퍼에 남은
       // 텍스트가 이미 전송됐을 수 있다. 끝까지 지웠다면 서버에서도 지운다.
@@ -1400,9 +1425,11 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     _scrollTerminalToBottomOnInput();
     _retractUnconfirmedHardwareText(text);
     _restoreStaleImePrefixIfNeeded(text);
+    _restoreUnlandedClearPrefixIfNeeded(text);
 
     if (_shouldBufferImeText(value)) {
       final committedEnd = _committedPrefixEndForImeText(value);
+      if (committedEnd < text.length) _imeTailStart = committedEnd;
       if (committedEnd > 0) {
         _sendNewCommittedPrefix(text, committedEnd);
       }
@@ -1473,6 +1500,22 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
 
   bool _hasActiveComposing(TextEditingValue value) {
     return value.composing.isValid && !value.composing.isCollapsed;
+  }
+
+  /// 데스크톱 IME가 조합 중에 편집 문맥을 통째로 교체한 경우.
+  /// '배포ㅎ' → '해' 또는 '배포ㅎ' → '' → '해'에서 '배포'는 이미 확정됐다.
+  /// 한 음절의 재조합('하' → '한')과 앞부분을 남기는 실제 삭제는 diff에 맡긴다.
+  bool _restartedHangulComposition(String text) {
+    final sent = _sentTextInputPrefix;
+    if (!_defersTextInputBufferClear ||
+        sent.isEmpty ||
+        _imeTailStart != sent.length ||
+        !_isHangulSyllableOrJamo(sent.codeUnitAt(sent.length - 1))) {
+      return false;
+    }
+    if (text.isEmpty) return true;
+    return text.codeUnitAt(0) != sent.codeUnitAt(0) &&
+        _isHangulSyllableOrJamo(text.codeUnitAt(0));
   }
 
   bool _sendNewCommittedPrefix(String text, int committedEnd) {
@@ -1682,10 +1725,18 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     });
   }
 
+  void _rememberClearedPrefix(String text) {
+    _unlandedClearText = text;
+    _unlandedClearAt = DateTime.now();
+  }
+
   void _clearTextInputBuffer() {
+    final cleared = _logicalInputValue().text;
+    if (cleared.isNotEmpty) _rememberClearedPrefix(cleared);
     _clearingInput = true;
     _inputController.value = _emptyImeEditingValue;
     _sentTextInputPrefix = '';
+    _imeTailStart = null;
     _retainsAndroidImeContext = false;
     _clearingInput = false;
     _updateComposingText(null);
@@ -1724,9 +1775,15 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
   }
 
   void _scheduleHardwareTextInput(String text) {
-    late final Timer timer;
-    timer = Timer(_hardwareTextFallbackDelay, () {
-      _pendingHardwareTextInput.remove(timer);
+    final revision = _nativeHangulRevision;
+    final composing = _nativeComposing.value;
+    final letter = text.length == 1 && _isAsciiLetter(text.codeUnitAt(0));
+    if (letter &&
+        composing != null &&
+        _isHangulSyllableOrJamo(composing.runes.first)) {
+      return;
+    }
+    void sendIfStillUnsent() {
       if (!mounted ||
           _guiEnabled ||
           !_inputFocusNode.hasFocus ||
@@ -1735,7 +1792,8 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
         return;
       }
       // 네이티브 IME 브리지가 조합 중이면 이 키는 IME가 소비한 것이다.
-      if (_nativeComposing.value != null) {
+      if (_nativeComposing.value != null ||
+          (letter && revision != _nativeHangulRevision)) {
         _traceInput('hardwareText skip "$text" native composing');
         return;
       }
@@ -1760,14 +1818,37 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
         return;
       }
       _sendHardwareTextInput(text);
+    }
+
+    late final Timer timer;
+    timer = Timer(_hardwareTextFallbackDelay, () {
+      _pendingHardwareTextInput.remove(timer);
+      sendIfStillUnsent();
     });
-    _pendingHardwareTextInput.add(timer);
+    _pendingHardwareTextInput[timer] = sendIfStillUnsent;
+  }
+
+  /// 폴백을 기다리는 글자를 지금 누른 순서대로 보낸다.
+  ///
+  /// 글자 키는 텍스트 입력 채널의 응답을 [_hardwareTextFallbackDelay]만큼
+  /// 기다렸다가 보낸다. 그 사이 Enter·방향키가 오면 그 키가 먼저 나가
+  /// `ls⏎`가 `l⏎s`가 된다. 터미널 키를 보내기 직전에 호출해 순서를 지킨다.
+  /// 뒤늦게 텍스트 채널로 같은 글자가 오면 [_consumeRecentHardwareText]가
+  /// 한 번만 보내도록 걸러 낸다.
+  void _flushPendingHardwareTextInput() {
+    if (_pendingHardwareTextInput.isEmpty) return;
+    final pending = Map.of(_pendingHardwareTextInput);
+    _pendingHardwareTextInput.clear();
+    for (final entry in pending.entries) {
+      entry.key.cancel();
+      entry.value();
+    }
   }
 
   bool get _isCurrentRoute => ModalRoute.of(context)?.isCurrent ?? true;
 
   void _cancelPendingHardwareTextInput() {
-    for (final timer in _pendingHardwareTextInput) {
+    for (final timer in _pendingHardwareTextInput.keys) {
       timer.cancel();
     }
     _pendingHardwareTextInput.clear();
@@ -1783,7 +1864,12 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     // 모바일 IME는 영문을 KeyEvent로, 한글을 TextInput으로 전달할 수 있다.
     // 영문 에코가 없다는 이유만으로 다음 한글 입력 때 이미 보낸 영문을
     // 조합 누출로 추측해 지우면 안 된다. 중복 제거 기록은 그대로 유지한다.
-    if (!usesSoftKeyboard) {
+    // 공백은 한글 조합을 끝낸다. 다음 음절의 지연 보정이 앞 단어나
+    // 공백까지 지우지 않도록 되돌릴 수 있는 구간도 여기서 끊는다.
+    if (text == ' ') {
+      _unconfirmedHardwareText = '';
+      _unconfirmedHardwareTextAt = null;
+    } else if (!usesSoftKeyboard) {
       _unconfirmedHardwareText += text;
       _unconfirmedHardwareTextAt = DateTime.now();
     }
@@ -1805,8 +1891,11 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     _unconfirmedHardwareText = '';
     _unconfirmedHardwareTextAt = null;
     // 되돌린 문자는 더 이상 IME 에코 중복 제거 대상이 아니다.
-    if (_recentHardwareText.startsWith(leaked)) {
-      _recentHardwareText = _recentHardwareText.substring(leaked.length);
+    if (_recentHardwareText.endsWith(leaked)) {
+      _recentHardwareText = _recentHardwareText.substring(
+        0,
+        _recentHardwareText.length - leaked.length,
+      );
       if (_recentHardwareText.isEmpty) _recentHardwareTextAt = null;
     }
   }
@@ -1949,6 +2038,33 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     _traceInput('textCommit restore stale prefix "$_sentTextInputPrefix"');
   }
 
+  /// 즉시 clear 플랫폼에서 clear(setEditingState)는 채널을 거쳐 플랫폼 모델에
+  /// 늦게 닿는다. 그 사이 다음 키의 insertText가 들어오면 플랫폼은 아직 지우지
+  /// 않은 텍스트 뒤에 새 글자를 붙여 `" -"`처럼 밀어 올린다. 이때
+  /// [_sentTextInputPrefix]는 clear 때 이미 비워졌으므로 그대로 두면 앞의
+  /// 공백을 한 번 더 보내고, 하드웨어 폴백 중복 제거 큐도 `" -"` 덩어리로
+  /// 어긋나 `-`까지 중복된다(macOS에서 `df -h` → `df  -h-`).
+  ///
+  /// 플랫폼은 새 입력이 있어야만 값을 밀어 올리므로, clear가 닿지 않았다면 값은
+  /// 반드시 "지운 텍스트 + 새 글자"로 지운 텍스트보다 길다. 같은 글자를 다시
+  /// 친 경우(값 == 지운 텍스트)는 clear가 닿은 것이므로 새로 보낸다. 지운 텍스트로
+  /// 시작하지 않는 값이 오면 clear가 닿았다고 보고 기억을 버린다.
+  void _restoreUnlandedClearPrefixIfNeeded(String text) {
+    final stale = _unlandedClearText;
+    if (stale.isEmpty) return;
+    final at = _unlandedClearAt;
+    final expired =
+        at == null || DateTime.now().difference(at) > _unlandedClearWindow;
+    if (expired || !text.startsWith(stale) || text.length <= stale.length) {
+      _unlandedClearText = '';
+      _unlandedClearAt = null;
+      return;
+    }
+    if (_sentTextInputPrefix.isNotEmpty) return;
+    _sentTextInputPrefix = stale;
+    _traceInput('textCommit restore unlanded clear prefix "$stale"');
+  }
+
   bool _looksLikeStaleHangulEdit(String staleText, String text) {
     if (text.isEmpty || staleText.isEmpty) return false;
     if (!_isHangulSyllableOrJamo(staleText.runes.last)) return false;
@@ -2010,6 +2126,16 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     final meta = HardwareKeyboard.instance.isMetaPressed && _metaModifierActive;
     final shift =
         HardwareKeyboard.instance.isShiftPressed && _shiftModifierActive;
+    // 네이티브 조합은 숨은 EditableText에 들어 있지 않다. 자모를 교체하는
+    // Backspace가 그 필드의 직전 영문이나 원격의 확정 음절을 지우지 않게
+    // Flutter 편집 동작도 건너뛰고 Windows 입력기에 맡긴다.
+    if (_nativeComposing.value != null &&
+        event.logicalKey == LogicalKeyboardKey.backspace &&
+        !ctrl &&
+        !alt &&
+        !meta) {
+      return KeyEventResult.skipRemainingHandlers;
+    }
     if (_shouldDeferEditingKeyToIme(
       event.logicalKey,
       ctrl: ctrl,
@@ -2110,6 +2236,7 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     }
     if (key != null &&
         (ctrl || alt || meta || _isNonPrintableKey(event.logicalKey))) {
+      if (!ctrl && !alt && !meta) _flushPendingHardwareTextInput();
       if (!ctrl &&
           !alt &&
           !meta &&
@@ -2480,6 +2607,9 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     final last = text.runes.last;
     return !_isHangulSyllableOrJamo(last);
   }
+
+  bool _isAsciiLetter(int code) =>
+      (code >= 0x41 && code <= 0x5A) || (code >= 0x61 && code <= 0x7A);
 
   bool _isHangulSyllableOrJamo(int rune) {
     // 완성형 한글 음절(가–힣)은 백스페이스로 직전 음절이 분해될 수 있다.

@@ -19,6 +19,14 @@
 // 넘기지 않고 IMM32에서 확정/조합 문자열만 읽어 순서대로 Dart에 전달한다.
 // 비활성 상태에서는 모든 메시지를 엔진에 그대로 넘기므로 일반 TextField의
 // IME 동작은 바뀌지 않는다.
+//
+// 원격 데스크톱(특히 모바일 클라이언트)이나 SendInput이 유니코드로 보낸 글자
+// (VK_PACKET)는 엔진이 키 이벤트로 넘기지 않고 편집 모델에만 넣는다. 활성화한
+// 동안에는 이 글자도 확정 문자열로 Dart에 전달한다.
+//
+// 한/영 상태(한국어 자판인지, 한글 모드인지)는 별도 채널
+// `vibe_terminal/input_source`로 알려 주고(`current`, `changed`) 바꾼다
+// (`setHangul`). 앱 화면의 한/영 표시가 입력기 상태를 따라간다.
 class TerminalImeBridge {
  public:
   TerminalImeBridge(flutter::BinaryMessenger* messenger, HWND view_window);
@@ -36,11 +44,18 @@ class TerminalImeBridge {
   // 메시지를 소비했으면 결과를, 엔진에 넘겨야 하면 std::nullopt를 반환한다.
   std::optional<LRESULT> HandleMessage(UINT message, WPARAM wparam,
                                        LPARAM lparam);
+  // VK_PACKET 뒤의 WM_CHAR를 확정 문자열로 보낸다.
+  std::optional<LRESULT> HandlePacketChar(WPARAM wparam);
+  std::optional<LRESULT> HandleCommittedChar(WPARAM wparam,
+                                             wchar_t& high_surrogate);
   void HandleMethodCall(
       const flutter::MethodCall<flutter::EncodableValue>& call,
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
 
   void SetEnabled(bool enabled);
+  flutter::EncodableValue InputMode();
+  void SendInputMode();
+  void SetHangul(bool hangul);
   void CompleteComposition();
   void BeginImeWindow();
   void EndImeWindow();
@@ -52,6 +67,8 @@ class TerminalImeBridge {
 
   HWND view_window_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      input_source_channel_;
   bool enabled_ = false;
   // 진단 전용: 켜져 있으면 IME 관련 원본 메시지를 Dart 입력 트레이스로 보낸다.
   bool trace_ = false;
@@ -59,6 +76,10 @@ class TerminalImeBridge {
   // 비활성 상태에서 엔진이 조합을 시작해 아직 끝내지 않았는지.
   bool engine_composing_ = false;
   RECT caret_rect_ = {0, 0, 1, 1};
+  // 직전 WM_KEYDOWN이 VK_PACKET이었는지, 기다리는 짝 글자 앞 반쪽.
+  bool packet_pending_ = false;
+  wchar_t packet_high_surrogate_ = 0;
+  wchar_t ime_high_surrogate_ = 0;
 };
 
 #endif  // RUNNER_TERMINAL_IME_BRIDGE_H_

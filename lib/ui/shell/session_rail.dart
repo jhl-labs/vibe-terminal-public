@@ -582,12 +582,17 @@ class SessionRail extends ConsumerWidget {
                                               ),
                                             ),
                                           ),
+                                          // 다음 프레임 전 연속 입력은 화면에 보이는
+                                          // 같은 동작(접기 또는 펼치기)을 요청한다.
                                           onToggleCollapsed: () => ref
                                               .read(
                                                 sessionTabGroupProvider
                                                     .notifier,
                                               )
-                                              .toggleCollapsed(block.group.id),
+                                              .setCollapsed(
+                                                block.group.id,
+                                                !block.group.collapsed,
+                                              ),
                                           onShowMenu: (position) =>
                                               showSessionTabGroupMenu(
                                                 railContext,

@@ -1,14 +1,39 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'app_version.dart';
+import 'error_reporter.dart';
 import 'theme.dart';
 import 'update_checker.dart';
 import 'update_notifier.dart';
 import '../state/providers.dart';
 import '../sync/sync_coordinator.dart';
 import '../ui/shell/app_shell.dart';
+
+/// 일부 Flutter SDK에서는 hover 콜백이 예외를 던지면 MouseTracker의
+/// 디버그 재진입 가드가 풀리지 않는다. 이후 모든 마우스 이벤트가 위젯에
+/// 도달하기 전에 실패한다. 최초 오류는 기록하고 후속 assertion을 확인한
+/// 경우에만 현재 이벤트 처리가 끝난 뒤 추적기를 한 번 교체한다.
+@visibleForTesting
+void recoverDebugMouseTracker(AppErrorRecord record) {
+  if (!kDebugMode ||
+      !record.error.contains('!_debugDuringDeviceUpdate') ||
+      !(record.stackTrace?.contains('MouseTracker._deviceUpdatePhase') ??
+          false)) {
+    return;
+  }
+  final binding = RendererBinding.instance;
+  final failed = binding.mouseTracker;
+  scheduleMicrotask(() {
+    if (!identical(binding.mouseTracker, failed)) return;
+    // Flutter가 제공하는 추적기 재초기화 API는 테스트용으로 표시되어 있다.
+    // ignore: invalid_use_of_visible_for_testing_member
+    binding.initMouseTracker();
+  });
+}
 
 class VibeTerminalApp extends StatelessWidget {
   const VibeTerminalApp({super.key});
@@ -39,10 +64,14 @@ class _AppRoot extends ConsumerStatefulWidget {
 class _AppRootState extends ConsumerState<_AppRoot>
     with WidgetsBindingObserver {
   bool _updateCheckStarted = false;
+  VoidCallback? _removeMouseRecovery;
 
   @override
   void initState() {
     super.initState();
+    if (kDebugMode) {
+      _removeMouseRecovery = appErrorReporter.addSink(recoverDebugMouseTracker);
+    }
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(_restoreSessionsOnStartup());
@@ -53,6 +82,7 @@ class _AppRootState extends ConsumerState<_AppRoot>
 
   @override
   void dispose() {
+    _removeMouseRecovery?.call();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }

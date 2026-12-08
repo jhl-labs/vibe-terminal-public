@@ -9,6 +9,8 @@
 namespace {
 
 constexpr char kChannelName[] = "vibe_terminal/terminal_ime";
+// 한/영 상태 채널. 앱 쪽에서 입력기의 한/영 상태를 읽고 바꿀 때 쓴다.
+constexpr char kInputSourceChannelName[] = "vibe_terminal/input_source";
 constexpr UINT_PTR kSubclassId = 0x56544945;  // 'VTIE'
 
 // ImmGetContext/ImmReleaseContext RAII.
@@ -57,6 +59,28 @@ TerminalImeBridge::TerminalImeBridge(flutter::BinaryMessenger* messenger,
   channel_->SetMethodCallHandler([this](const auto& call, auto result) {
     HandleMethodCall(call, std::move(result));
   });
+  input_source_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          messenger, kInputSourceChannelName,
+          &flutter::StandardMethodCodec::GetInstance());
+  input_source_channel_->SetMethodCallHandler([this](const auto& call,
+                                                     auto result) {
+    if (call.method_name() == "current") {
+      result->Success(InputMode());
+      return;
+    }
+    if (call.method_name() == "setHangul") {
+      const auto* hangul = std::get_if<bool>(call.arguments());
+      if (hangul == nullptr) {
+        result->Error("bad_args", "setHangul expects a bool");
+        return;
+      }
+      SetHangul(*hangul);
+      result->Success(InputMode());
+      return;
+    }
+    result->NotImplemented();
+  });
   ::SetWindowSubclass(view_window_, SubclassProc, kSubclassId,
                       reinterpret_cast<DWORD_PTR>(this));
 }
@@ -65,6 +89,9 @@ TerminalImeBridge::~TerminalImeBridge() {
   ::RemoveWindowSubclass(view_window_, SubclassProc, kSubclassId);
   if (channel_) {
     channel_->SetMethodCallHandler(nullptr);
+  }
+  if (input_source_channel_) {
+    input_source_channel_->SetMethodCallHandler(nullptr);
   }
 }
 
@@ -90,6 +117,12 @@ std::optional<LRESULT> TerminalImeBridge::HandleMessage(UINT message,
   if (trace_) {
     Trace(message, wparam, lparam);
   }
+  // 한/영 전환은 켜짐 여부와 상관없이 알린다(메시지는 엔진에도 그대로 넘긴다).
+  if ((message == WM_IME_NOTIFY && (wparam == IMN_SETCONVERSIONMODE ||
+                                    wparam == IMN_SETOPENSTATUS)) ||
+      message == WM_INPUTLANGCHANGE) {
+    SendInputMode();
+  }
   if (!enabled_) {
     // 엔진이 조합을 시작했는지 기억해 둔다. 조합 도중 활성화되면 그 조합의
     // 종료 메시지를 엔진에도 전달해야 엔진 편집 모델이 조합 상태에 갇히지
@@ -103,6 +136,19 @@ std::optional<LRESULT> TerminalImeBridge::HandleMessage(UINT message,
   }
 
   switch (message) {
+    case WM_KEYDOWN:
+      // VK_PACKET 뒤에는 TranslateMessage가 만든 WM_CHAR가 반드시 온다. 그 사이
+      // 엔진이 앞선 키를 다시 보낼 수 있으므로 다른 키로 지우지 않는다.
+      if (wparam == VK_PACKET) {
+        packet_pending_ = true;
+      }
+      return std::nullopt;
+    case WM_CHAR:
+      return HandlePacketChar(wparam);
+    case WM_IME_CHAR:
+      // 일부 입력기는 확정 문자를 별도 메시지로 보낸다. 일반 WM_CHAR로
+      // 변환되기 전에 같은 네이티브 확정 경로로 전달한다.
+      return HandleCommittedChar(wparam, ime_high_surrogate_);
     case WM_IME_STARTCOMPOSITION:
       BeginImeWindow();
       // 엔진 핸들러와 같이 DefWindowProc의 기본 조합 창을 띄우지 않는다.
@@ -118,6 +164,11 @@ std::optional<LRESULT> TerminalImeBridge::HandleMessage(UINT message,
       // 일부 IME는 확정과 다음 조합을 한 메시지로 보낸다. 확정을 먼저 처리한다.
       if (lparam & GCS_RESULTSTR) {
         commit = ReadCompositionString(GCS_RESULTSTR);
+        if (!commit || commit->empty()) {
+          // 다음 조합을 읽을 수 있어도 확정을 읽지 못한 메시지까지
+          // 소비하면 Windows의 기본 확정 문자 전달 경로가 막힌다.
+          return std::nullopt;
+        }
       }
       if (lparam & GCS_COMPSTR) {
         composing = ReadCompositionString(GCS_COMPSTR);
@@ -141,6 +192,35 @@ std::optional<LRESULT> TerminalImeBridge::HandleMessage(UINT message,
       return TRUE;
   }
   return std::nullopt;
+}
+
+std::optional<LRESULT> TerminalImeBridge::HandlePacketChar(WPARAM wparam) {
+  if (!packet_pending_) {
+    return std::nullopt;
+  }
+  packet_pending_ = false;
+  return HandleCommittedChar(wparam, packet_high_surrogate_);
+}
+
+std::optional<LRESULT> TerminalImeBridge::HandleCommittedChar(
+    WPARAM wparam, wchar_t& high_surrogate) {
+  const wchar_t unit = static_cast<wchar_t>(wparam);
+  if (IS_HIGH_SURROGATE(unit)) {
+    high_surrogate = unit;
+    return 0;
+  }
+  std::wstring text;
+  if (high_surrogate != 0 && IS_LOW_SURROGATE(unit)) {
+    text.push_back(high_surrogate);
+  }
+  high_surrogate = 0;
+  if (unit < 0x20 || unit == 0x7f) {
+    // 제어 문자는 엔진의 키 처리에 맡긴다.
+    return std::nullopt;
+  }
+  text.push_back(unit);
+  SendComposition(text, std::nullopt);
+  return 0;
 }
 
 void TerminalImeBridge::HandleMethodCall(
@@ -191,8 +271,50 @@ void TerminalImeBridge::SetEnabled(bool enabled) {
   CompleteComposition();
   if (!enabled) {
     EndImeWindow();
+    packet_pending_ = false;
+    packet_high_surrogate_ = 0;
+    ime_high_surrogate_ = 0;
   }
   enabled_ = enabled;
+}
+
+flutter::EncodableValue TerminalImeBridge::InputMode() {
+  const LANGID language = LOWORD(::GetKeyboardLayout(0));
+  const bool korean = PRIMARYLANGID(language) == LANG_KOREAN;
+  bool hangul = false;
+  ImmContext context(view_window_);
+  if (korean && context.IsValid() && ::ImmGetOpenStatus(context.get())) {
+    DWORD conversion = 0;
+    DWORD sentence = 0;
+    if (::ImmGetConversionStatus(context.get(), &conversion, &sentence)) {
+      hangul = (conversion & IME_CMODE_NATIVE) != 0;
+    }
+  }
+  flutter::EncodableMap mode;
+  mode[flutter::EncodableValue("korean")] = flutter::EncodableValue(korean);
+  mode[flutter::EncodableValue("hangul")] = flutter::EncodableValue(hangul);
+  return flutter::EncodableValue(mode);
+}
+
+void TerminalImeBridge::SendInputMode() {
+  input_source_channel_->InvokeMethod(
+      "changed", std::make_unique<flutter::EncodableValue>(InputMode()));
+}
+
+void TerminalImeBridge::SetHangul(bool hangul) {
+  ImmContext context(view_window_);
+  if (!context.IsValid()) {
+    return;
+  }
+  DWORD conversion = 0;
+  DWORD sentence = 0;
+  ::ImmGetConversionStatus(context.get(), &conversion, &sentence);
+  conversion = hangul ? (conversion | IME_CMODE_NATIVE)
+                      : (conversion & ~static_cast<DWORD>(IME_CMODE_NATIVE));
+  if (hangul) {
+    ::ImmSetOpenStatus(context.get(), TRUE);
+  }
+  ::ImmSetConversionStatus(context.get(), conversion, sentence);
 }
 
 void TerminalImeBridge::CompleteComposition() {
@@ -248,12 +370,17 @@ std::optional<std::wstring> TerminalImeBridge::ReadCompositionString(
     return std::nullopt;
   }
   const LONG bytes = ::ImmGetCompositionStringW(context.get(), type, nullptr, 0);
-  if (bytes < 0) {
+  if (bytes < 0 || bytes % sizeof(wchar_t) != 0) {
     return std::nullopt;
   }
   std::wstring text(bytes / sizeof(wchar_t), L'\0');
   if (bytes > 0) {
-    ::ImmGetCompositionStringW(context.get(), type, text.data(), bytes);
+    const LONG copied =
+        ::ImmGetCompositionStringW(context.get(), type, text.data(), bytes);
+    if (copied < 0 || copied > bytes || copied % sizeof(wchar_t) != 0) {
+      return std::nullopt;
+    }
+    text.resize(copied / sizeof(wchar_t));
   }
   return text;
 }
