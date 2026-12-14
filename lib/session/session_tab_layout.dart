@@ -149,6 +149,34 @@ List<SessionPlacement> placeSession(
   return normalizeSessionPlacements(rest);
 }
 
+/// [tabGroupId] 그룹 전체를 멤버 순서·소속 그대로 [target] 위치로 옮긴 새 배치.
+/// [SessionDropTarget.tabGroupId]는 쓰지 않는다(그룹은 다른 그룹에 들어가지
+/// 않는다). 기준 세션이 옮기는 그룹의 멤버이거나 없으면 원래 목록을 돌려준다.
+/// 다른 그룹 가운데를 가리키면 정리 후 그 그룹 뒤에 놓인다.
+List<SessionPlacement> placeTabGroup(
+  List<SessionPlacement> placements,
+  String tabGroupId,
+  SessionDropTarget target,
+) {
+  final moving = [
+    for (final placement in placements)
+      if (placement.tabGroupId == tabGroupId) placement,
+  ];
+  if (moving.isEmpty) return placements;
+  final rest = [
+    for (final placement in placements)
+      if (placement.tabGroupId != tabGroupId) placement,
+  ];
+  var index = rest.length;
+  if (target.anchorId case final anchorId?) {
+    final anchorIndex = rest.indexWhere((p) => p.id == anchorId);
+    if (anchorIndex < 0) return placements;
+    index = target.after ? anchorIndex + 1 : anchorIndex;
+  }
+  rest.insertAll(index, moving);
+  return normalizeSessionPlacements(rest);
+}
+
 /// 접힌 탭 그룹 헤더에 보일 대표 상태. 확인이 필요한 상태를 우선한다
 /// (입력 필요 > 완료·미확인 > 작업 중 > 대기). 상태가 하나도 없으면 null.
 SessionAttentionState? strongestAttentionState(

@@ -115,8 +115,13 @@ class _LogViewerPanelState extends ConsumerState<LogViewerPanel> {
       _detailText = null;
       _detailError = null;
       _detailLoading = true;
-      _findController.clear();
-      _findQuery = '';
+      // 내용 검색으로 찾은 로그는 같은 검색어로 바로 찾아 준다.
+      final query = _searchController.text.trim();
+      final carry = query.length >= sessionLogContentSearchMinLength
+          ? query
+          : '';
+      _findController.text = carry;
+      _findQuery = carry;
       _findOnlyMatches = false;
       _activeMatchIndex = 0;
       _lineKeys.clear();
@@ -159,6 +164,7 @@ class _LogViewerPanelState extends ConsumerState<LogViewerPanel> {
       _detailLoading = false;
       _detailText = text;
     });
+    if (_findQuery.isNotEmpty) _scrollToActiveMatch();
   }
 
   bool get _liveTailing => _liveTailTimer != null;
@@ -270,12 +276,16 @@ class _LogViewerPanelState extends ConsumerState<LogViewerPanel> {
   }
 
   Future<void> _copy(SessionLog log) async {
-    final text = await ref
-        .read(sessionLogRepositoryProvider)
-        .readPlainText(log);
-    if (!mounted) return;
-    await Clipboard.setData(ClipboardData(text: text));
-    _showSnack('로그 내용을 복사했습니다');
+    try {
+      final text = await ref
+          .read(sessionLogRepositoryProvider)
+          .readPlainTextDetailed(log);
+      if (!mounted) return;
+      await Clipboard.setData(ClipboardData(text: text.text));
+      _showSnack(text.truncated ? '로그가 길어 마지막 부분만 복사했습니다' : '로그 내용을 복사했습니다');
+    } catch (_) {
+      _showSnack('로그를 읽지 못해 복사하지 못했습니다');
+    }
   }
 
   Future<void> _shareFile(SessionLog log) async {
@@ -309,15 +319,24 @@ class _LogViewerPanelState extends ConsumerState<LogViewerPanel> {
       // 아래에서 클립보드로 대체한다.
     }
     if (!mounted) return;
-    final text = await ref
-        .read(sessionLogRepositoryProvider)
-        .readPlainText(log);
-    if (!mounted) return;
-    await Clipboard.setData(ClipboardData(text: text));
-    _showSnack('공유할 수 없어 로그 내용을 클립보드에 복사했습니다');
+    try {
+      final text = await ref
+          .read(sessionLogRepositoryProvider)
+          .readPlainText(log);
+      if (!mounted) return;
+      await Clipboard.setData(ClipboardData(text: text));
+      _showSnack('공유할 수 없어 로그 내용을 클립보드에 복사했습니다');
+    } catch (_) {
+      _showSnack('로그를 읽지 못해 내보내지 못했습니다');
+    }
   }
 
   Future<void> _delete(SessionLog log) async {
+    // 목록을 읽은 뒤 세션이 끝났을 수 있으니 지금 상태를 다시 확인한다.
+    try {
+      log = await ref.read(sessionLogRepositoryProvider).getById(log.id) ?? log;
+    } catch (_) {}
+    if (!mounted) return;
     if (log.active) {
       _showSnack('기록 중인 로그는 삭제할 수 없습니다');
       return;
@@ -349,6 +368,8 @@ class _LogViewerPanelState extends ConsumerState<LogViewerPanel> {
       message = '기록 중인 로그는 삭제할 수 없습니다';
     } on FileSystemException {
       message = '로그 파일을 사용 중이라 삭제하지 못했습니다';
+    } catch (_) {
+      message = '로그를 삭제하지 못했습니다';
     }
     if (!mounted) return;
     // 실패했더라도 목록을 다시 읽어 실제 상태와 어긋나지 않게 한다.
@@ -357,7 +378,14 @@ class _LogViewerPanelState extends ConsumerState<LogViewerPanel> {
   }
 
   Future<void> _deleteInactive() async {
-    final count = _logs.where((log) => !log.active).length;
+    // 검색 중이면 목록에 보이는 로그만 지운다. 확인 창의 개수와 실제로 지우는
+    // 범위를 같게 한다.
+    final targets = [
+      for (final log in _logs)
+        if (!log.active) log,
+    ];
+    final filtered = _searchController.text.trim().isNotEmpty;
+    final count = targets.length;
     if (count == 0) {
       _showSnack('삭제할 종료 로그가 없습니다');
       return;
@@ -366,7 +394,11 @@ class _LogViewerPanelState extends ConsumerState<LogViewerPanel> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('종료 로그 모두 삭제'),
-        content: Text('기록 중이 아닌 로그 $count개를 모두 삭제할까요?'),
+        content: Text(
+          filtered
+              ? '검색 결과 중 기록 중이 아닌 로그 $count개를 삭제할까요?'
+              : '기록 중이 아닌 로그 $count개를 모두 삭제할까요?',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -381,15 +413,22 @@ class _LogViewerPanelState extends ConsumerState<LogViewerPanel> {
     );
     if (confirmed != true) return;
 
-    final removed = await ref
-        .read(sessionLogRepositoryProvider)
-        .deleteInactive();
+    final repo = ref.read(sessionLogRepositoryProvider);
+    var removed = 0;
+    for (final log in targets) {
+      try {
+        await repo.delete(log);
+        removed += 1;
+      } catch (_) {
+        // 그사이 기록을 시작했거나 파일이 잠긴 로그는 남긴다.
+      }
+    }
     if (!mounted) return;
     _reload(clearSelection: true);
     _showSnack(
       removed == count
           ? '로그 $removed개를 삭제했습니다'
-          : '로그 $removed개를 삭제했습니다. ${count - removed}개는 파일을 사용 중이라 남겼습니다',
+          : '로그 $removed개를 삭제했습니다. ${count - removed}개는 사용 중이라 남겼습니다',
     );
   }
 
@@ -404,7 +443,10 @@ class _LogViewerPanelState extends ConsumerState<LogViewerPanel> {
           _LogHeader(
             selected: selected,
             onBack: selected == null ? null : _closeDetail,
-            onRefresh: () => _reload(),
+            onRefresh: () {
+              _reload();
+              if (selected != null) unawaited(_loadDetail(selected));
+            },
             onDeleteInactive: selected == null ? _deleteInactive : null,
           ),
           Expanded(
@@ -707,7 +749,7 @@ class _LogHeader extends StatelessWidget {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  selected == null ? 'output history only' : selected!.endpoint,
+                  selected == null ? '세션 출력·입력 기록' : selected!.endpoint,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
@@ -957,7 +999,8 @@ class _LogFindBar extends StatelessWidget {
                   controller: controller,
                   enabled: !loading,
                   onChanged: onChanged,
-                  onSubmitted: (_) => onNext(),
+                  // 포커스를 유지해 Enter를 거듭 눌러 다음 결과로 넘어가게 한다.
+                  onEditingComplete: onNext,
                   decoration: InputDecoration(
                     prefixIcon: const Icon(Icons.search, size: 18),
                     suffixIcon: controller.text.isEmpty
@@ -1308,7 +1351,7 @@ class _LogEmptyState extends StatelessWidget {
             ),
             SizedBox(height: 6),
             Text(
-              '새 세션을 열면 출력 로그가 자동으로 기록됩니다. 입력 내용은 저장하지 않습니다.',
+              '새 세션을 열면 출력과 입력한 명령이 자동으로 기록됩니다. 비밀번호 입력은 가려서 저장합니다.',
               textAlign: TextAlign.center,
               style: TextStyle(
                 color: VibeColors.onSurfaceDim,

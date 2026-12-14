@@ -6,6 +6,7 @@ import '../core/result.dart';
 import '../data/models/host.dart';
 import '../terminal/terminal_engine.dart';
 import 'session_group.dart';
+import 'session_persona.dart';
 import '../settings/app_settings.dart';
 import '../settings/terminal_preferences.dart';
 
@@ -77,6 +78,7 @@ class RestoredSessionContext {
 /// 활성 SSH 세션 하나의 런타임 상태.
 class SessionInfo {
   SessionInfo({
+    this.resumePending = false,
     required this.id,
     required this.host,
     required this.engine,
@@ -85,6 +87,7 @@ class SessionInfo {
     this.error,
     this.failure,
     this.title,
+    this.persona,
     this.connectedAt,
     this.restoredContext,
     this.groupId = defaultSessionGroupId,
@@ -123,6 +126,7 @@ class SessionInfo {
   final String? error;
   final Failure? failure;
   final String? title;
+  final SessionPersona? persona;
 
   /// 가장 최근에 connected 상태가 된 시각. 연결 지속 시간(uptime) 계산에 사용.
   /// 재연결 시 갱신되며, connected가 아니면 null일 수 있다.
@@ -150,17 +154,24 @@ class SessionInfo {
   /// 앱 세션은 복원 스냅샷에 저장되지 않는다.
   final String? appId;
 
+  String get chatName =>
+      persona == null ? displayName : '${persona!.label} · $displayName';
+
   String get displayName {
     final cleaned = title?.trim();
     if (cleaned != null && cleaned.isNotEmpty) return cleaned;
     return host.alias;
   }
 
+  final bool resumePending;
+
   SessionInfo copyWith({
+    bool? resumePending,
     SessionStatus? status,
     Object? error = _unchanged,
     Failure? failure,
     Object? title = _unchanged,
+    Object? persona = _unchanged,
     Object? connectedAt = _unchanged,
     Object? restoredContext = _unchanged,
     String? groupId,
@@ -173,6 +184,7 @@ class SessionInfo {
     TerminalPreferences? terminalPreferences,
     TerminalPreferences? terminalDefaults,
   }) => SessionInfo(
+    resumePending: resumePending ?? this.resumePending,
     id: id,
     host: host,
     engine: engine,
@@ -182,6 +194,9 @@ class SessionInfo {
     status: status ?? this.status,
     error: identical(error, _unchanged) ? this.error : error as String?,
     failure: failure ?? this.failure,
+    persona: identical(persona, _unchanged)
+        ? this.persona
+        : persona as SessionPersona?,
     title: identical(title, _unchanged) ? this.title : title as String?,
     connectedAt: identical(connectedAt, _unchanged)
         ? this.connectedAt

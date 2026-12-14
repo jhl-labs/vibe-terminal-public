@@ -88,46 +88,68 @@ class AppSyncLocalStore implements SyncLocalStore {
     final secretRefsToDelete = <String>[];
     var keptReferenced = false;
     var changed = 0;
-    final applied = await _db.transaction(() async {
-      if (await _fingerprint() != expectedFingerprint) {
-        throw const SyncLocalChangedException();
-      }
-      // 참조되는 쪽(키 → Identity → 호스트) 순서로 넣고, 지울 때는 반대로
-      // 지워 참조 중인 행을 판단할 때 이번 변경이 모두 반영돼 있게 한다.
-      for (final section in _sections) {
-        final changes = result.localChanges[section.name];
-        if (changes != null) {
-          changed += await section.applyUpserts(changes.upserts);
+    final createdSecretRefs = <String>{};
+    final String applied;
+    try {
+      applied = await _db.transaction(() async {
+        if (await _fingerprint() != expectedFingerprint) {
+          throw const SyncLocalChangedException();
+        }
+        // 참조되는 쪽(키 → Identity → 호스트) 순서로 넣고, 지울 때는 반대로
+        // 지워 참조 중인 행을 판단할 때 이번 변경이 모두 반영돼 있게 한다.
+        for (final section in _sections) {
+          final changes = result.localChanges[section.name];
+          if (changes != null) {
+            changed += await section.applyUpserts(
+              changes.upserts,
+              insertOnly: result.insertOnly,
+              createdSecretRefs: createdSecretRefs,
+            );
+          }
+        }
+        if (!result.insertOnly) {
+          for (final section in _sections.reversed) {
+            final changes = result.localChanges[section.name];
+            if (changes == null) continue;
+            final outcome = await section.applyDeletes(
+              changes,
+              secretRefsToDelete: secretRefsToDelete,
+            );
+            changed += outcome.deleted;
+            if (outcome.kept > 0) keptReferenced = true;
+          }
+          // 트리거의 삭제 기록을 병합된 원래 삭제 시각으로 바꾼다.
+          await _db.delete(_db.syncTombstones).go();
+          await _db.batch((batch) {
+            batch.insertAll(_db.syncTombstones, [
+              for (final tombstone in result.merged.tombstones)
+                SyncTombstonesCompanion.insert(
+                  entity: tombstone.entity,
+                  recordId: tombstone.id,
+                  deletedAt: tombstone.deletedAt,
+                ),
+            ]);
+          });
+        }
+        return _fingerprint();
+      });
+    } catch (_) {
+      // For a file import these keys belong only to rows rolled back above.
+      for (final ref in createdSecretRefs) {
+        try {
+          await _secureStore.deleteSecret(ref);
+        } catch (_) {
+          // Try the remaining entries and surface the original import failure.
         }
       }
-      for (final section in _sections.reversed) {
-        final changes = result.localChanges[section.name];
-        if (changes == null) continue;
-        final outcome = await section.applyDeletes(
-          changes,
-          secretRefsToDelete: secretRefsToDelete,
-        );
-        changed += outcome.deleted;
-        if (outcome.kept > 0) keptReferenced = true;
-      }
-      // 위 삭제가 트리거로 남긴 기록을 병합된 기록(원래 삭제 시각)으로 바꾼다.
-      await _db.delete(_db.syncTombstones).go();
-      await _db.batch((batch) {
-        batch.insertAll(_db.syncTombstones, [
-          for (final tombstone in result.merged.tombstones)
-            SyncTombstonesCompanion.insert(
-              entity: tombstone.entity,
-              recordId: tombstone.id,
-              deletedAt: tombstone.deletedAt,
-            ),
-        ]);
-      });
-      return _fingerprint();
-    });
+      rethrow;
+    }
     for (final ref in secretRefsToDelete) {
       await _secureStore.deleteSecret(ref);
     }
-    final settings = result.settingsFromRemote;
+    final settings = result.insertOnly && _readSettings().updatedAt != null
+        ? null
+        : result.settingsFromRemote;
     if (settings != null) {
       _applySettings(settings);
       changed++;

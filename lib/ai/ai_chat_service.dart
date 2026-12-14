@@ -17,6 +17,7 @@ class AiChatMessage {
     required this.createdAt,
     this.isError = false,
     this.contextNote,
+    this.authorLabel,
   });
 
   final AiChatRole role;
@@ -27,6 +28,9 @@ class AiChatMessage {
   /// 답변에 어떤 추가 컨텍스트가 쓰였는지 말풍선 아래에 작게 보여 주는 안내.
   /// 예: "세션 로그 마지막 2000줄 참조". 모델에 다시 보내지는 않는다.
   final String? contextNote;
+
+  /// 응답 시점의 아바타와 이름. 모델 요청에는 포함되지 않는다.
+  final String? authorLabel;
 }
 
 enum AiChatFailureKind {

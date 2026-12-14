@@ -7,6 +7,7 @@ import '../agent/agent_launcher.dart';
 import '../core/atomic_file.dart';
 import '../data/models/host.dart';
 import 'session_group.dart';
+import 'session_persona.dart';
 import 'session_tab_group.dart';
 import '../settings/terminal_preferences.dart';
 
@@ -16,6 +17,7 @@ class RestoredSessionEntry {
     required this.hostId,
     this.authorizationId,
     this.title,
+    this.persona,
     this.terminalText,
     this.currentWorkingDirectory,
     this.localShellType,
@@ -31,7 +33,14 @@ class RestoredSessionEntry {
     this.agentWorkspace,
     this.terminalPreferences,
     this.terminalDefaults,
+    this.openedAt,
+    this.lastUsedAt,
   });
+
+  /// 세션을 연 시각과 마지막으로 사용한 시각. 세션 목록 정렬에 쓴다.
+  /// 이전 버전 스냅샷에는 없다.
+  final DateTime? openedAt;
+  final DateTime? lastUsedAt;
 
   final TerminalPreferences? terminalPreferences;
   final TerminalPreferences? terminalDefaults;
@@ -39,6 +48,7 @@ class RestoredSessionEntry {
   final String hostId;
   final String? authorizationId;
   final String? title;
+  final SessionPersona? persona;
   final String? terminalText;
   final String? currentWorkingDirectory;
   final LocalShellType? localShellType;
@@ -65,6 +75,7 @@ class RestoredSessionEntry {
       'terminalDefaults': terminalDefaults!.toJson(),
     if (localSessionId != null) 'localSessionId': localSessionId,
     if (title != null) 'title': title,
+    if (persona != null) 'persona': persona!.toJson(),
     if (terminalText != null && terminalText!.isNotEmpty)
       'terminalText': terminalText,
     if (currentWorkingDirectory != null && currentWorkingDirectory!.isNotEmpty)
@@ -81,6 +92,8 @@ class RestoredSessionEntry {
     if (remoteSessionId != null && remoteSessionId!.isNotEmpty)
       'remoteSessionId': remoteSessionId,
     if (agentWorkspace != null) 'agentWorkspace': agentWorkspace!.toJson(),
+    if (openedAt != null) 'openedAt': openedAt!.millisecondsSinceEpoch,
+    if (lastUsedAt != null) 'lastUsedAt': lastUsedAt!.millisecondsSinceEpoch,
   };
 
   static RestoredSessionEntry? fromJson(Object? value) {
@@ -115,6 +128,7 @@ class RestoredSessionEntry {
           ? value['localSessionId'] as String
           : null,
       title: title is String ? title : null,
+      persona: SessionPersona.fromJson(value['persona']),
       terminalText: terminalText is String ? terminalText : null,
       currentWorkingDirectory: currentWorkingDirectory is String
           ? currentWorkingDirectory
@@ -141,8 +155,14 @@ class RestoredSessionEntry {
       terminalDefaults: value['terminalDefaults'] is Map
           ? TerminalPreferences.fromJson(value['terminalDefaults'])
           : null,
+      openedAt: _timeFromJson(value['openedAt']),
+      lastUsedAt: _timeFromJson(value['lastUsedAt']),
     );
   }
+
+  static DateTime? _timeFromJson(Object? value) => value is int && value > 0
+      ? DateTime.fromMillisecondsSinceEpoch(value)
+      : null;
 
   /// 탭 그룹 소속만 지운 정확한 사본. 스냅샷을 읽을 때 유효하지 않은 소속을
   /// 지운다. 저장 형식을 거치지 않으므로 값이 정규화되거나 빠지지 않는다.
@@ -154,6 +174,7 @@ class RestoredSessionEntry {
     hostId: hostId,
     authorizationId: authorizationId,
     title: title,
+    persona: persona,
     terminalText: terminalText,
     currentWorkingDirectory: currentWorkingDirectory,
     localShellType: localShellType,
@@ -168,6 +189,8 @@ class RestoredSessionEntry {
     agentWorkspace: agentWorkspace,
     terminalPreferences: terminalPreferences,
     terminalDefaults: terminalDefaults,
+    openedAt: openedAt,
+    lastUsedAt: lastUsedAt,
   );
 
   static LocalShellType? _localShellTypeFromJson(Object? value) {

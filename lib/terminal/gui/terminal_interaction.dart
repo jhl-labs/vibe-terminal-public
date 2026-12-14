@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:xterm/xterm.dart';
 
 import '../../agent/agent_session_inspector.dart';
+import '../tmux_viewport_padding.dart';
 
 part 'codex_async_interaction.dart';
 
@@ -97,7 +98,9 @@ class TerminalInteraction {
       rows.add(text.toString().trimRight());
       wrappedRows.add(line.isWrapped);
     }
-    final screen = rows.join('\n');
+    final contentRows = TmuxViewportPadding.contentRows(rows);
+    wrappedRows.length = contentRows.length;
+    final screen = contentRows.join('\n');
     final inspection = AgentSessionInspector.inspect(
       screen,
       title: title,
@@ -105,7 +108,7 @@ class TerminalInteraction {
     );
     final hint = inspection.isConfirmedAgent ? inspection.agentHint : '';
     return TerminalInteractionParser.parse(
-      rows,
+      contentRows,
       agentHint: hint,
       cursorX: buffer.cursorX,
       cursorY: buffer.cursorY,
@@ -208,6 +211,47 @@ class TerminalInteractionParser {
       agent = 'opencode';
     }
     if (!const {'claude', 'codex', 'opencode'}.contains(agent)) return null;
+    // Windows Claude Code can omit option numbers. Bind the choice to the
+    // complete workspace prompt including the path and the order of options.
+    if (agent == 'claude' &&
+        footer == last &&
+        footerText.contains('enter to confirm') &&
+        footerText.contains('esc to cancel')) {
+      final start = rows.lastIndexWhere(
+        (row) => row.trim() == 'Accessing workspace:',
+      );
+      if (start >= 0 && start < footer) {
+        final body = rows
+            .sublist(start, footer)
+            .map((row) => row.trim())
+            .where((row) => row.isNotEmpty)
+            .toList();
+        final items = body.reversed.take(2).toList().reversed.toList();
+        final options = [
+          for (final (i, row) in items.indexed)
+            TerminalInteractionOption(
+              i + 1,
+              row.replaceFirst(RegExp(r'^[>❯]\s+'), ''),
+              selected: RegExp(r'^[>❯]\s+').hasMatch(row),
+            ),
+        ];
+        final labels = options.map((o) => o.label).toList();
+        if (body.length >= 4 &&
+            labels.contains('No, exit') &&
+            labels.contains('Yes, I trust this folder') &&
+            options.where((o) => o.selected).length == 1) {
+          final question = body.take(body.length - 2).join('\n');
+          return TerminalInteraction(
+            agent: agent,
+            kind: TerminalInteractionKind.choices,
+            question: question,
+            options: options,
+            identity: '$agent:workspace:$question:$labels',
+            cursor: cursor,
+          );
+        }
+      }
+    }
     if (agent == 'opencode' &&
         lower.contains('reject permission') &&
         lower.contains('tell opencode what to do differently')) {

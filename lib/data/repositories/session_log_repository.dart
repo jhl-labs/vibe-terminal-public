@@ -10,6 +10,7 @@ import 'package:path_provider/path_provider.dart';
 import '../db/app_database.dart';
 import '../models/host.dart';
 import '../models/session_log.dart';
+import '../models/session_text_query.dart';
 
 const _maxPlainTextReadBytes = 1024 * 1024;
 const _truncatedLogNotice = '[앞부분 생략됨: 마지막 1 MB만 표시합니다]';
@@ -183,12 +184,67 @@ class SessionLogRepository {
     return matches;
   }
 
+  /// Find a matching line in retained logs for these exact open sessions.
+  /// Search reads the full file, independently of the log viewer's tail limit.
+  Future<({Map<String, String> previews, bool incomplete})> findSessionText(
+    Map<String, String> hostsBySession,
+    SessionTextQuery query, {
+    required bool Function() isCanceled,
+  }) async {
+    final previews = <String, String>{};
+    var incomplete = false;
+    if (hostsBySession.isEmpty || query.isEmpty || isCanceled()) {
+      return (previews: previews, incomplete: false);
+    }
+    await _recoverPreviousRun();
+    final rows =
+        await (_db.select(_db.sessionLogs)
+              ..where((table) => table.sessionId.isIn(hostsBySession.keys))
+              ..orderBy([(table) => OrderingTerm.desc(table.startedAt)]))
+            .get();
+
+    for (final row in rows) {
+      if (isCanceled() || previews.length == hostsBySession.length) break;
+      if (hostsBySession[row.sessionId] != row.hostId ||
+          previews.containsKey(row.sessionId)) {
+        continue;
+      }
+      try {
+        await _flushWriter(row.id);
+        if (isCanceled()) break;
+        final file = File(row.logPath);
+        final lines = file
+            .openRead(0, await file.length())
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .transform(const LineSplitter());
+        await for (final raw in lines) {
+          if (isCanceled()) break;
+          final preview = query.previewOf(_stripAnsi(raw));
+          if (preview == null) continue;
+          previews[row.sessionId] = preview;
+          break;
+        }
+      } on FileSystemException {
+        // A retained file can be removed or become unreadable during search.
+        incomplete = true;
+      }
+    }
+    return (previews: previews, incomplete: incomplete);
+  }
+
+  Future<void> _flushWriter(String logId) async {
+    for (final writer in _openWriters.toList()) {
+      if (writer.id == logId) {
+        await writer.flushPendingWrites();
+        return;
+      }
+    }
+  }
+
   /// 표시 상한을 적용한 평문과 잘림 여부를 함께 돌려준다.
   Future<SessionLogText> readPlainTextDetailed(SessionLog log) async {
     // 기록 중인 로그는 모아 둔 출력부터 파일에 쓴 뒤 읽는다.
-    for (final writer in _openWriters.toList()) {
-      if (writer.id == log.id) await writer.flushPendingWrites();
-    }
+    await _flushWriter(log.id);
     final file = File(log.logPath);
     if (!await file.exists()) return SessionLogText.empty;
     final length = await file.length();

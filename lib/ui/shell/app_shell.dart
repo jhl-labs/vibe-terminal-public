@@ -6,6 +6,7 @@ import '../../session/server_work_tabs.dart';
 import 'session_close_dialog.dart';
 import 'panes/session_pane_activity_frame.dart';
 import 'panes/pane_preset_icon.dart';
+import 'shell_tooltip.dart';
 import 'session_bulk_dialog.dart';
 import 'local_background_sessions_dialog.dart';
 import 'background_schedule_dialog.dart';
@@ -24,6 +25,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
 
 import '../../agent/agent_chat_notifier.dart';
+import '../../agent/terminal_conversation.dart';
 import '../../agent/agent_launcher.dart';
 import '../../agent/agent_models.dart';
 import '../../agent/agent_notification_notifier.dart';
@@ -123,6 +125,10 @@ class AppShell extends ConsumerStatefulWidget {
 class _AppShellState extends ConsumerState<AppShell> {
   final _paneDeckKey = GlobalKey<SessionPaneDeckState>();
 
+  /// 우측 패널 내용을 최대화 오버레이와 원래 자리 사이에서 옮겨도 각 앱의
+  /// 상태(초안·스크롤·진행 중 요청)가 유지되게 한다.
+  final _rightPanelContentKey = GlobalKey();
+
   /// 포그라운드 공지 푸시 구독. 텔레메트리가 없는 빌드에서는 빈 스트림이다.
   StreamSubscription<TelemetryMessage>? _messageSub;
 
@@ -183,7 +189,7 @@ class _AppShellState extends ConsumerState<AppShell> {
         .closeSession(id, intent: SessionCloseIntent.detachRemoteWork),
   );
 
-  /// 좌측 레일의 이전/다음 세션 버튼. 현재 그룹에 세션이 2개 이상일 때만 활성.
+  /// 터미널 헤더와 모바일 전환은 현재 작업공간 안에서 이동한다.
   VoidCallback? _cycleSessionHandler(int delta) {
     final groupId = ref.read(sessionGroupProvider).activeGroupId;
     final count = ref
@@ -1392,6 +1398,23 @@ class _AppShellState extends ConsumerState<AppShell> {
       }
     });
     final rightPanel = ref.watch(rightPanelProvider);
+    ref.listen(rightPanelProvider, (_, next) {
+      final id = ref.read(activeSessionIdProvider);
+      if (!context.isCompact ||
+          !next.open ||
+          next.tool != RightPanelTool.aiChat ||
+          !ref.read(aiChatTerminalDocumentsProvider).contains(id)) {
+        return;
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final panel = ref.read(rightPanelProvider);
+        if (panel.open && panel.tool == RightPanelTool.aiChat) {
+          _mobileScaffoldKey.currentState?.openEndDrawer();
+        }
+      });
+      WidgetsBinding.instance.ensureVisualUpdate();
+    });
     final sessions = ref.watch(sessionManagerProvider);
     final activeId = ref.watch(activeSessionIdProvider);
     final activeGroupId = ref.watch(sessionGroupProvider).activeGroupId;
@@ -1408,7 +1431,10 @@ class _AppShellState extends ConsumerState<AppShell> {
     final features = ref.watch(buildFeaturesProvider);
     final settings = ref.watch(appSettingsProvider);
     final availableTools = _enabledRightPanelTools(features, settings);
-    final agentAttention = features.aiChat
+    // 패널을 열기 전에 터미널에서 제출한 CLI 대화도 같은 세션에 기록한다.
+    if (features.aiChat) ref.watch(terminalConversationProvider.notifier);
+    final agentLabs = ref.watch(agentLabsEnabledProvider);
+    final agentAttention = agentLabs
         ? ref.watch(agentChatProvider.select(_agentToolAttention))
         : _AgentToolAttention.none;
     if (features.aiChat) {
@@ -1821,7 +1847,7 @@ class _AppShellState extends ConsumerState<AppShell> {
                     _closeMobileDrawer();
                     await _duplicateSession(context, ref, session);
                   },
-                  onOpenAgentWorktrees: () {
+                  onImportSessions: () {
                     _closeMobileDrawer();
                     _openAgentWorktrees(context, ref);
                   },
@@ -1835,8 +1861,6 @@ class _AppShellState extends ConsumerState<AppShell> {
                     _closeMobileDrawer();
                     _showSessionBulk(context);
                   },
-                  onPreviousSession: _cycleSessionHandler(-1),
-                  onNextSession: _cycleSessionHandler(1),
                 ),
               ),
             ),
@@ -1869,44 +1893,101 @@ class _AppShellState extends ConsumerState<AppShell> {
     }
 
     // 데스크톱: 좌측 세션 보드 + 중앙 터미널 + 우측 도구 스트립.
+    // 최대화하면 패널을 터미널 영역 위에 덮는다. 세션 리스트는 그대로 두어
+    // 세션을 바꿔 가며 세션별 AI Chat을 볼 수 있다. 원래 자리는 같은 폭으로
+    // 비워 두어 뒤에 가려진 터미널의 크기(PTY 행·열)가 바뀌지 않는다.
+    final maximized =
+        rightPanel.open &&
+        availableTools.isNotEmpty &&
+        ref.watch(rightPanelMaximizedProvider);
+    void onOpenSettings() => showVibeTerminalSettings(context);
+    final rightPanelSlot = _ResizableRightPanel(
+      key: const ValueKey('desktop-right-panel-slot'),
+      contentKey: _rightPanelContentKey,
+      maximized: maximized,
+      onOpenSettings: onOpenSettings,
+      paneLayoutPanel: _buildPaneLayoutPanel(context),
+    );
     return _withBackNavigation(
       withAppShortcuts(
         Scaffold(
           body: SafeArea(
             child: ColoredBox(
               color: VibeColors.bg,
-              child: Row(
+              child: Stack(
                 children: [
-                  _ResizableLeftPanel(
-                    onNewSession: () => _newSession(context, ref),
-                    onDuplicateSession: (session) =>
-                        _duplicateSession(context, ref, session),
-                    onOpenAgentWorktrees: () =>
-                        _openAgentWorktrees(context, ref),
-                    onOpenSettings: () => showVibeTerminalSettings(context),
-                    onBulk: () => _showSessionBulk(context),
-                    onPreviousSession: _cycleSessionHandler(-1),
-                    onNextSession: _cycleSessionHandler(1),
-                  ),
-                  const _PaneDivider(),
-                  Expanded(child: centerArea),
-                  if (availableTools.isNotEmpty) ...[
-                    const _PaneDivider(),
-                    _ToolStrip(
-                      panelState: rightPanel,
-                      availableTools: availableTools,
-                      agentAttention: agentAttention,
-                      onToggleTool: (tool) =>
-                          ref.read(rightPanelProvider.notifier).toggle(tool),
+                  Positioned.fill(
+                    child: Row(
+                      children: [
+                        // 최대화 중에도 세션 리스트는 남겨 세션별 AI Chat을
+                        // 오갈 수 있게 한다.
+                        _ResizableLeftPanel(
+                          onNewSession: () => _newSession(context, ref),
+                          onDuplicateSession: (session) =>
+                              _duplicateSession(context, ref, session),
+                          onOpenAgentWorktrees: () =>
+                              _openAgentWorktrees(context, ref),
+                          onOpenSettings: () =>
+                              showVibeTerminalSettings(context),
+                          onBulk: () => _showSessionBulk(context),
+                        ),
+                        const _PaneDivider(),
+                        // 가려진 터미널이 키 입력을 받지 않게 한다.
+                        Expanded(
+                          child: ExcludeFocus(
+                            excluding: maximized,
+                            child: centerArea,
+                          ),
+                        ),
+                        if (availableTools.isNotEmpty) ...[
+                          const _PaneDivider(),
+                          // 최대화 중에는 비워 둔 패널 자리를 스트립 앞으로 옮겨
+                          // 스트립이 오른쪽 끝에 남게 한다. 폭 합계는 같아서
+                          // 터미널 크기는 바뀌지 않는다.
+                          if (rightPanel.open && maximized) ...[
+                            rightPanelSlot,
+                            const _PaneDivider(),
+                          ],
+                          _ToolStrip(
+                            key: const ValueKey('desktop-tool-strip'),
+                            panelState: rightPanel,
+                            availableTools: availableTools,
+                            agentAttention: agentAttention,
+                            maximized: maximized,
+                            onToggleTool: (tool) => ref
+                                .read(rightPanelProvider.notifier)
+                                .toggle(tool),
+                            onToggleMaximized: () => ref
+                                .read(rightPanelMaximizedProvider.notifier)
+                                .toggle(),
+                          ),
+                          if (rightPanel.open && !maximized) ...[
+                            const _PaneDivider(),
+                            rightPanelSlot,
+                          ],
+                        ],
+                      ],
                     ),
-                    if (rightPanel.open) ...[
-                      const _PaneDivider(),
-                      _ResizableRightPanel(
-                        onOpenSettings: () => showVibeTerminalSettings(context),
+                  ),
+                  if (maximized)
+                    Positioned(
+                      left:
+                          desktopLeftPanelWidth(
+                            context,
+                            settings: settings,
+                            collapsed: ref.watch(leftPanelCollapsedProvider),
+                          ) +
+                          1,
+                      top: 0,
+                      bottom: 0,
+                      right: _ToolStrip.width + 1,
+                      child: _MaximizedRightPanel(
+                        key: const ValueKey('right-panel-maximized'),
+                        contentKey: _rightPanelContentKey,
+                        onOpenSettings: onOpenSettings,
                         paneLayoutPanel: _buildPaneLayoutPanel(context),
                       ),
-                    ],
-                  ],
+                    ),
                 ],
               ),
             ),
@@ -1974,33 +2055,42 @@ class _ResizableLeftPanel extends ConsumerStatefulWidget {
     required this.onOpenAgentWorktrees,
     required this.onOpenSettings,
     this.onBulk,
-    this.onPreviousSession,
-    this.onNextSession,
   });
 
   final VoidCallback onNewSession;
   final Future<void> Function(SessionInfo session) onDuplicateSession;
   final VoidCallback onOpenAgentWorktrees;
   final VoidCallback onOpenSettings;
-  final VoidCallback? onBulk, onPreviousSession, onNextSession;
+  final VoidCallback? onBulk;
 
   @override
   ConsumerState<_ResizableLeftPanel> createState() =>
       _ResizableLeftPanelState();
 }
 
+double _clampLeftPanelWidth(BuildContext context, double width) {
+  final max = (MediaQuery.sizeOf(context).width * 0.42)
+      .clamp(AppSettings.minLeftPanelWidth, AppSettings.maxLeftPanelWidth)
+      .toDouble();
+  return width.clamp(AppSettings.minLeftPanelWidth, max).toDouble();
+}
+
+/// 데스크톱 좌측 패널(세션 리스트)이 차지하는 폭. 최대화한 우측 패널이 이
+/// 오른쪽부터 덮는다.
+@visibleForTesting
+double desktopLeftPanelWidth(
+  BuildContext context, {
+  required AppSettings settings,
+  required bool collapsed,
+}) => collapsed
+    ? _CollapsedLeftPanel.width
+    : _clampLeftPanelWidth(context, settings.leftPanelWidth);
+
 class _ResizableLeftPanelState extends ConsumerState<_ResizableLeftPanel> {
   double? _dragWidth;
 
-  double _maxWidth(BuildContext context) {
-    final screenWidth = MediaQuery.sizeOf(context).width;
-    return (screenWidth * 0.42)
-        .clamp(AppSettings.minLeftPanelWidth, AppSettings.maxLeftPanelWidth)
-        .toDouble();
-  }
-
   double _clampWidth(BuildContext context, double width) =>
-      width.clamp(AppSettings.minLeftPanelWidth, _maxWidth(context)).toDouble();
+      _clampLeftPanelWidth(context, width);
 
   void _startResize(double width) {
     setState(() => _dragWidth = width);
@@ -2047,13 +2137,11 @@ class _ResizableLeftPanelState extends ConsumerState<_ResizableLeftPanel> {
               width: width,
               onNewSession: widget.onNewSession,
               onDuplicateSession: widget.onDuplicateSession,
-              onOpenAgentWorktrees: widget.onOpenAgentWorktrees,
+              onImportSessions: widget.onOpenAgentWorktrees,
               onOpenSettings: widget.onOpenSettings,
               onCollapse: () =>
                   ref.read(leftPanelCollapsedProvider.notifier).collapse(),
               onBulk: widget.onBulk,
-              onPreviousSession: widget.onPreviousSession,
-              onNextSession: widget.onNextSession,
             ),
           ),
           if (canResize)
@@ -2075,6 +2163,8 @@ class _CollapsedLeftPanel extends StatelessWidget {
     required this.onOpenSettings,
   });
 
+  static const width = 52.0;
+
   final VoidCallback onExpand;
   final VoidCallback onNewSession;
   final VoidCallback onOpenSettings;
@@ -2082,7 +2172,7 @@ class _CollapsedLeftPanel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      width: 52,
+      width: width,
       color: VibeColors.surface,
       child: SafeArea(
         child: Column(
@@ -2139,7 +2229,7 @@ class _LeftPanelResizeHandle extends StatelessWidget {
       top: 0,
       bottom: 0,
       width: 10,
-      child: Tooltip(
+      child: ShellTooltip(
         message: '좌측 패널 폭 조절',
         child: MouseRegion(
           cursor: SystemMouseCursors.resizeLeftRight,
@@ -2169,10 +2259,17 @@ class _LeftPanelResizeHandle extends StatelessWidget {
 
 class _ResizableRightPanel extends ConsumerStatefulWidget {
   const _ResizableRightPanel({
+    super.key,
+    required this.contentKey,
+    required this.maximized,
     required this.onOpenSettings,
     required this.paneLayoutPanel,
   });
 
+  final GlobalKey contentKey;
+
+  /// 최대화 중에는 내용이 오버레이로 옮겨 가고 이 자리는 폭만 유지한다.
+  final bool maximized;
   final VoidCallback? onOpenSettings;
   final Widget paneLayoutPanel;
 
@@ -2221,6 +2318,12 @@ class _ResizableRightPanelState extends ConsumerState<_ResizableRightPanel> {
     final settings = ref.watch(appSettingsProvider);
     final width = _clampWidth(context, _dragWidth ?? settings.rightPanelWidth);
     final canResize = MediaQuery.sizeOf(context).width >= 700;
+    if (widget.maximized) {
+      return SizedBox(
+        width: width,
+        child: const ColoredBox(color: VibeColors.surface),
+      );
+    }
 
     return SizedBox(
       width: width,
@@ -2228,6 +2331,7 @@ class _ResizableRightPanelState extends ConsumerState<_ResizableRightPanel> {
         children: [
           Positioned.fill(
             child: _RightPanelContent(
+              key: widget.contentKey,
               onOpenSettings: widget.onOpenSettings,
               paneLayoutPanel: widget.paneLayoutPanel,
             ),
@@ -2237,8 +2341,66 @@ class _ResizableRightPanelState extends ConsumerState<_ResizableRightPanel> {
               onDragStart: () => _startResize(width),
               onDragUpdate: _resize,
               onDragEnd: _endResize,
+              onDoubleTap: () =>
+                  ref.read(rightPanelMaximizedProvider.notifier).toggle(),
             ),
         ],
+      ),
+    );
+  }
+}
+
+/// 터미널 영역을 덮는 최대화된 우측 패널. 왼쪽 가장자리를 두 번 누르거나
+/// 도구 스트립의 버튼·Esc로 이전 크기로 돌아간다.
+class _MaximizedRightPanel extends ConsumerWidget {
+  const _MaximizedRightPanel({
+    super.key,
+    required this.contentKey,
+    required this.onOpenSettings,
+    required this.paneLayoutPanel,
+  });
+
+  final GlobalKey contentKey;
+  final VoidCallback? onOpenSettings;
+  final Widget paneLayoutPanel;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    void restore() => ref.read(rightPanelMaximizedProvider.notifier).restore();
+    return CallbackShortcuts(
+      bindings: {const SingleActivator(LogicalKeyboardKey.escape): restore},
+      child: FocusScope(
+        autofocus: true,
+        child: Container(
+          decoration: const BoxDecoration(
+            color: VibeColors.surface,
+            border: Border(right: BorderSide(color: VibeColors.borderSoft)),
+          ),
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: _RightPanelContent(
+                  key: contentKey,
+                  onOpenSettings: onOpenSettings,
+                  paneLayoutPanel: paneLayoutPanel,
+                ),
+              ),
+              Positioned(
+                left: 0,
+                top: 0,
+                bottom: 0,
+                width: 6,
+                child: ShellTooltip(
+                  message: '두 번 눌러 이전 크기로',
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onDoubleTap: restore,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -2249,11 +2411,15 @@ class _RightPanelResizeHandle extends StatelessWidget {
     required this.onDragStart,
     required this.onDragUpdate,
     required this.onDragEnd,
+    this.onDoubleTap,
   });
 
   final VoidCallback onDragStart;
   final ValueChanged<DragUpdateDetails> onDragUpdate;
   final VoidCallback onDragEnd;
+
+  /// 두 번 눌러 최대화한다.
+  final VoidCallback? onDoubleTap;
 
   @override
   Widget build(BuildContext context) {
@@ -2262,12 +2428,13 @@ class _RightPanelResizeHandle extends StatelessWidget {
       top: 0,
       bottom: 0,
       width: 10,
-      child: Tooltip(
+      child: ShellTooltip(
         message: '우측 패널 폭 조절',
         child: MouseRegion(
           cursor: SystemMouseCursors.resizeLeftRight,
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
+            onDoubleTap: onDoubleTap,
             onHorizontalDragStart: (_) => onDragStart(),
             onHorizontalDragUpdate: onDragUpdate,
             onHorizontalDragEnd: (_) => onDragEnd(),
@@ -2365,16 +2532,27 @@ extension on _AgentToolAttention {
 
 class _ToolStrip extends ConsumerWidget {
   const _ToolStrip({
+    super.key,
     required this.panelState,
     required this.availableTools,
     required this.agentAttention,
     required this.onToggleTool,
+    this.maximized = false,
+    this.onToggleMaximized,
   });
+
+  static const width = 52.0;
 
   final RightPanelState panelState;
   final List<RightPanelTool> availableTools;
   final _AgentToolAttention agentAttention;
   final ValueChanged<RightPanelTool> onToggleTool;
+
+  /// 우측 패널이 최대화되어 있는지.
+  final bool maximized;
+
+  /// 패널이 열려 있을 때 최대화·이전 크기 버튼을 보인다.
+  final VoidCallback? onToggleMaximized;
 
   Future<void> _showContextMenu(
     BuildContext context,
@@ -2418,7 +2596,7 @@ class _ToolStrip extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     if (availableTools.isEmpty) return const SizedBox.shrink();
     return Container(
-      width: 52,
+      width: width,
       color: VibeColors.surface,
       child: SafeArea(
         child: GestureDetector(
@@ -2436,42 +2614,69 @@ class _ToolStrip extends ConsumerWidget {
             onReorderItem: (oldIndex, newIndex) =>
                 _reorder(ref, oldIndex, newIndex),
             children: [
-              for (final (index, tool) in availableTools.indexed)
-                ReorderableDragStartListener(
-                  key: ValueKey('tool-strip-${tool.name}'),
-                  index: index,
-                  child: Padding(
-                    padding: const EdgeInsets.only(bottom: 4),
-                    child: Builder(
-                      builder: (context) {
-                        final attention = tool == RightPanelTool.agentChat
-                            ? agentAttention
-                            : _AgentToolAttention.none;
-                        final baseTooltip = _rightPanelToolLabel(tool);
-                        final tooltip = attention.label == null
-                            ? baseTooltip
-                            : '$baseTooltip · ${attention.label}';
-                        return _ToolButton(
-                          tooltip: tooltip,
-                          active: panelState.open && panelState.tool == tool,
-                          icon: rightPanelToolIcon(tool),
-                          attention: attention,
-                          onPressed: () => onToggleTool(tool),
-                        );
-                      },
-                    ),
+              Expanded(child: _reorderableTools(ref)),
+              if (panelState.open && onToggleMaximized != null) ...[
+                const Divider(height: 9, indent: 12, endIndent: 12),
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: _ToolButton(
+                    key: const ValueKey('tool-strip-maximize'),
+                    tooltip: maximized ? '이전 크기로 (Esc)' : '패널 최대화',
+                    active: maximized,
+                    icon: maximized
+                        ? Icons.close_fullscreen
+                        : Icons.open_in_full,
+                    onPressed: onToggleMaximized,
                   ),
                 ),
+              ],
             ],
           ),
         ),
       ),
     );
   }
+
+  Widget _reorderableTools(WidgetRef ref) {
+    return ReorderableListView(
+      buildDefaultDragHandles: false,
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      onReorderItem: (oldIndex, newIndex) => _reorder(ref, oldIndex, newIndex),
+      children: [
+        for (final (index, tool) in availableTools.indexed)
+          ReorderableDragStartListener(
+            key: ValueKey('tool-strip-${tool.name}'),
+            index: index,
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: Builder(
+                builder: (context) {
+                  final attention = tool == RightPanelTool.agentChat
+                      ? agentAttention
+                      : _AgentToolAttention.none;
+                  final baseTooltip = rightPanelToolLabel(tool);
+                  final tooltip = attention.label == null
+                      ? baseTooltip
+                      : '$baseTooltip · ${attention.label}';
+                  return _ToolButton(
+                    tooltip: tooltip,
+                    active: panelState.open && panelState.tool == tool,
+                    icon: rightPanelToolIcon(tool),
+                    attention: attention,
+                    onPressed: () => onToggleTool(tool),
+                  );
+                },
+              ),
+            ),
+          ),
+      ],
+    );
+  }
 }
 
 class _ToolButton extends StatelessWidget {
   const _ToolButton({
+    super.key,
     required this.tooltip,
     required this.active,
     required this.icon,
@@ -2488,13 +2693,15 @@ class _ToolButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Semantics(
-      button: true,
-      label: tooltip,
-      excludeSemantics: true,
-      child: Tooltip(
-        message: tooltip,
-        excludeFromSemantics: true,
+    return ShellTooltip(
+      message: tooltip,
+      excludeFromSemantics: true,
+      child: Semantics(
+        button: true,
+        label: tooltip,
+        enabled: onPressed != null,
+        onTap: onPressed,
+        excludeSemantics: true,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 6),
           child: SizedBox.square(
@@ -2552,6 +2759,7 @@ class _AgentAttentionBadge extends StatelessWidget {
 
 class _RightPanelContent extends ConsumerWidget {
   const _RightPanelContent({
+    super.key,
     required this.onOpenSettings,
     required this.paneLayoutPanel,
   });
@@ -2582,13 +2790,18 @@ class _RightPanelContent extends ConsumerWidget {
       RightPanelTool.snippets => const SnippetPanel(),
       RightPanelTool.sessionInfo => const SessionInfoPanel(),
       RightPanelTool.memo => const MemoPanel(),
+      // 세 도구가 같은 위젯 타입이라 키가 없으면 상태(열린 파일, 홈 경로)를
+      // 서로 이어받는다.
       RightPanelTool.claudeSettings => const CliConfigPanel(
+        key: ValueKey('cli-config-claude'),
         app: CliConfigApp.claude,
       ),
       RightPanelTool.codexSettings => const CliConfigPanel(
+        key: ValueKey('cli-config-codex'),
         app: CliConfigApp.codex,
       ),
       RightPanelTool.opencodeSettings => const CliConfigPanel(
+        key: ValueKey('cli-config-opencode'),
         app: CliConfigApp.opencode,
       ),
       RightPanelTool.community => const CommunityPanel(),

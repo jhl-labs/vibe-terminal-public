@@ -717,9 +717,33 @@ class AgentScheduleListDialog extends ConsumerWidget {
                     onToggle: (enabled) => ref
                         .read(agentScheduleProvider.notifier)
                         .setEnabled(tasks[index].id, enabled),
-                    onDelete: () => ref
-                        .read(agentScheduleProvider.notifier)
-                        .remove(tasks[index].id),
+                    onDelete: () async {
+                      final task = tasks[index];
+                      final confirmed = await showDialog<bool>(
+                        context: context,
+                        builder: (ctx) => AlertDialog(
+                          title: const Text('예약 삭제'),
+                          content: Text(
+                            '"${task.title}" 예약을 삭제할까요? 되돌릴 수 없습니다.',
+                          ),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.pop(ctx, false),
+                              child: const Text('취소'),
+                            ),
+                            FilledButton(
+                              key: const ValueKey(
+                                'agent-schedule-delete-confirm',
+                              ),
+                              onPressed: () => Navigator.pop(ctx, true),
+                              child: const Text('삭제'),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (confirmed != true) return;
+                      ref.read(agentScheduleProvider.notifier).remove(task.id);
+                    },
                     onEdit: onEdit == null
                         ? null
                         : () {

@@ -25,6 +25,29 @@ abstract interface class SessionPort {
   void submit();
 }
 
+/// 세션이 앱 안에서 어디에 놓여 있고 무엇을 하고 있는지 알려 주는 부가 정보.
+///
+/// 외부 에이전트가 사용자가 보는 것과 같은 구성(세션 그룹, 탭 그룹, 돌고 있는
+/// agent, Agent Chat이 맡긴 역할)으로 세션을 고를 수 있게 한다.
+abstract interface class SessionContextPort {
+  /// JSON으로 보낼 수 있는 값만 담는다. 모르는 항목은 넣지 않는다.
+  Map<String, Object?> get context;
+}
+
+/// 세션에서 사용자가 나눈 대화 기록. 터미널로 보낸 것과 AI 도우미에게 물은
+/// 것을 시간순 한 줄로 합쳐, 외부 에이전트가 화면만으로는 알 수 없는
+/// "무엇을 시켰고 무슨 일이 있었는지"를 읽게 한다.
+abstract interface class SessionConversationPort {
+  /// 오래된 것부터 최대 [limit]개. 각 항목은 JSON으로 보낼 수 있는 값이며
+  /// 비밀 값은 가린다.
+  List<Map<String, Object?>> conversation({int limit});
+}
+
+/// 선택한 세션의 대화 이름과 전문 분야를 플래너에 제공한다.
+abstract interface class PersonaSessionPort {
+  String? get personaHint;
+}
+
 /// 현재 열린 세션 집합의 스냅샷 제공자.
 abstract interface class SessionPortRegistry {
   /// 지금 존재하는 모든 세션 포트.

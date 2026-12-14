@@ -214,11 +214,152 @@ class AiChatNotifier extends Notifier<List<AiChatMessage>> {
   void add(AiChatMessage message) => state = [...state, message];
 
   void clear() => state = const [];
+
+  /// 보관해 둔 대화를 다시 열 때 지금 대화를 통째로 바꾼다.
+  void replace(List<AiChatMessage> messages) => state = [...messages];
 }
+
+/// '새 대화'로 접어 둔 AI 대화 하나. 세션마다 여러 개를 두고 다시 열 수 있다.
+class AiChatThread {
+  AiChatThread({required this.id, required this.messages});
+
+  final int id;
+  final List<AiChatMessage> messages;
+
+  /// 목록에 보일 이름: 첫 질문의 앞부분.
+  String get title {
+    final first = messages
+        .where((m) => m.role == AiChatRole.user)
+        .map((m) => m.content.trim().replaceAll(RegExp(r'\s+'), ' '))
+        .where((text) => text.isNotEmpty)
+        .firstOrNull;
+    if (first == null) return '대화';
+    return first.length > 24 ? '${first.substring(0, 24)}…' : first;
+  }
+}
+
+/// 세션별로 접어 둔 AI 대화 목록. [aiChatMessagesProvider]는 언제나 지금
+/// 열려 있는 대화이고, 예약 루틴·세션 목록 표시도 그 대화를 따른다.
+class AiChatThreads extends Notifier<List<AiChatThread>> {
+  AiChatThreads(this.sessionId);
+
+  final String sessionId;
+  static const maxThreads = 8;
+  int _nextId = 0;
+
+  @override
+  List<AiChatThread> build() => const [];
+
+  /// 지금 대화를 접어 두고 빈 대화로 시작한다. 가장 오래된 것부터 밀려난다.
+  void startNew() => _swap(const []);
+
+  /// 접어 둔 대화를 열고, 보던 대화는 접어 둔다.
+  void open(int id) {
+    final thread = state.where((t) => t.id == id).firstOrNull;
+    if (thread == null) return;
+    state = [
+      for (final t in state)
+        if (t.id != id) t,
+    ];
+    _swap(thread.messages);
+  }
+
+  void remove(int id) => state = [
+    for (final t in state)
+      if (t.id != id) t,
+  ];
+
+  void _swap(List<AiChatMessage> next) {
+    final current = ref.read(aiChatMessagesProvider(sessionId));
+    if (current.isNotEmpty) {
+      final threads = [
+        ...state,
+        AiChatThread(id: _nextId++, messages: current),
+      ];
+      state = threads.length > maxThreads
+          ? threads.sublist(threads.length - maxThreads)
+          : threads;
+    }
+    ref.read(aiChatMessagesProvider(sessionId).notifier).replace(next);
+  }
+}
+
+final aiChatThreadsProvider =
+    NotifierProvider.family<AiChatThreads, List<AiChatThread>, String>(
+      AiChatThreads.new,
+    );
 
 final aiChatMessagesProvider =
     NotifierProvider.family<AiChatNotifier, List<AiChatMessage>, String>(
       AiChatNotifier.new,
+    );
+
+/// 세션 레일에 보여 줄 AI Chat 진행 상태.
+enum AiChatActivity {
+  /// 요청을 보내고 답변을 기다리는 중.
+  thinking,
+
+  /// 사용자가 보지 않는 동안 도착한 답변.
+  replied,
+
+  /// 사용자가 보지 않는 동안 실패로 끝난 요청.
+  failed,
+}
+
+/// 세션별 AI Chat 진행 상태. 패널은 열린 세션 하나만 보여 주므로, 다른 세션의
+/// 답변이 도착했는지·생각 중인지는 레일에서 알려 준다. 사용자가 그 세션의
+/// AI Chat을 보면 [markSeen]으로 지운다.
+class AiChatActivityNotifier extends Notifier<Map<String, AiChatActivity>> {
+  @override
+  Map<String, AiChatActivity> build() {
+    // 닫힌 세션의 표시가 남지 않게 정리한다.
+    ref.listen(sessionManagerProvider, (_, sessions) {
+      retain({for (final session in sessions) session.id});
+    });
+    return const {};
+  }
+
+  void start(String sessionId) => _set(sessionId, AiChatActivity.thinking);
+
+  /// 전송이 끝났을 때 부른다. [seen]이면 사용자가 이미 보고 있으므로 지운다.
+  void finish(String sessionId, {required bool seen, bool failed = false}) {
+    if (seen) {
+      remove(sessionId);
+      return;
+    }
+    _set(sessionId, failed ? AiChatActivity.failed : AiChatActivity.replied);
+  }
+
+  /// 확인하지 않은 답변 표시만 지운다. 생각 중 표시는 유지한다.
+  void markSeen(String sessionId) {
+    final current = state[sessionId];
+    if (current == null || current == AiChatActivity.thinking) return;
+    remove(sessionId);
+  }
+
+  void remove(String sessionId) {
+    if (!state.containsKey(sessionId)) return;
+    state = {...state}..remove(sessionId);
+  }
+
+  /// 닫힌 세션의 표시를 정리한다.
+  void retain(Set<String> sessionIds) {
+    if (state.keys.every(sessionIds.contains)) return;
+    state = {
+      for (final entry in state.entries)
+        if (sessionIds.contains(entry.key)) entry.key: entry.value,
+    };
+  }
+
+  void _set(String sessionId, AiChatActivity activity) {
+    if (state[sessionId] == activity) return;
+    state = {...state, sessionId: activity};
+  }
+}
+
+final aiChatActivityProvider =
+    NotifierProvider<AiChatActivityNotifier, Map<String, AiChatActivity>>(
+      AiChatActivityNotifier.new,
     );
 
 final hostListProvider = FutureProvider<List<Host>>(
@@ -1291,6 +1432,31 @@ final rightPanelProvider =
       RightPanelController.new,
     );
 
+/// 데스크톱 우측 패널을 최대화했는지. 패널을 닫으면 이전 크기로 돌아간다.
+class RightPanelMaximizedController extends Notifier<bool> {
+  @override
+  bool build() {
+    ref.listen(rightPanelProvider.select((panel) => panel.open), (_, open) {
+      if (!open) state = false;
+    });
+    return false;
+  }
+
+  void toggle() => state ? restore() : state = true;
+
+  /// 이전 크기로 돌아가면 가려져 있던 터미널에 키보드 초점을 돌려준다.
+  void restore() {
+    if (!state) return;
+    state = false;
+    ref.read(keyboardFocusRequestProvider.notifier).request();
+  }
+}
+
+final rightPanelMaximizedProvider =
+    NotifierProvider<RightPanelMaximizedController, bool>(
+      RightPanelMaximizedController.new,
+    );
+
 class LeftPanelController extends Notifier<bool> {
   @override
   bool build() => false;
@@ -1322,4 +1488,8 @@ final sessionLogListProvider = FutureProvider<List<SessionLog>>(
 
 final snippetListProvider = FutureProvider<List<Snippet>>(
   (ref) => ref.watch(snippetRepositoryProvider).getAll(),
+);
+
+final agentLabsEnabledProvider = Provider<bool>(
+  (ref) => ref.watch(buildFeaturesProvider).aiChat,
 );

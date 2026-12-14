@@ -14,6 +14,7 @@ class TerminalGuiController extends ChangeNotifier {
   bool paused = false;
   bool pending = false;
   bool _enabled = true;
+  bool _pointerActive = false;
   Timer? _timer;
 
   void _changed() {
@@ -28,7 +29,29 @@ class TerminalGuiController extends ChangeNotifier {
       }
       return;
     }
+    if (_pointerActive) {
+      pending = true;
+      return;
+    }
+    _scheduleRefresh();
+  }
+
+  void _scheduleRefresh() {
     _timer ??= Timer(const Duration(milliseconds: 180), refresh);
+  }
+
+  /// Keep the text under a pointer stable until Flutter decides whether the
+  /// gesture selects text, taps a link, or scrolls. A tap can quietly catch up.
+  void setPointerActive(bool value) {
+    if (_pointerActive == value) return;
+    _pointerActive = value;
+    if (value) {
+      if (_timer != null) pending = true;
+      _timer?.cancel();
+      _timer = null;
+    } else if (_enabled && !paused && pending) {
+      _scheduleRefresh();
+    }
   }
 
   void setEnabled(bool value) {
@@ -44,6 +67,7 @@ class TerminalGuiController extends ChangeNotifier {
 
   void pause() {
     if (paused) return;
+    if (_timer != null) pending = true;
     _timer?.cancel();
     _timer = null;
     paused = true;
@@ -58,6 +82,10 @@ class TerminalGuiController extends ChangeNotifier {
   void refresh() {
     _timer?.cancel();
     _timer = null;
+    if (_pointerActive) {
+      pending = true;
+      return;
+    }
     final next = TerminalGuiDocument.capture(terminal);
     final changed = document != next || pending;
     document = next;

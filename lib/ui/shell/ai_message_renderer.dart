@@ -268,8 +268,17 @@ class _MarkdownText extends StatelessWidget {
       ),
       onTapLink: (text, href, title) async {
         final uri = Uri.tryParse(href ?? '');
-        if (uri == null) return;
-        await launchUrl(uri, mode: LaunchMode.externalApplication);
+        // 답변은 원격 터미널 내용으로 만들어지므로 웹·메일 링크만 연다.
+        // file:이나 앱 전용 스킴은 열지 않는다.
+        if (uri == null ||
+            !const {'http', 'https', 'mailto'}.contains(uri.scheme)) {
+          return;
+        }
+        try {
+          await launchUrl(uri, mode: LaunchMode.externalApplication);
+        } catch (_) {
+          // 열 수 있는 앱이 없으면 그대로 둔다.
+        }
       },
     );
   }

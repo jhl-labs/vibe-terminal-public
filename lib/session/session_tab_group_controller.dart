@@ -150,6 +150,20 @@ class SessionTabGroupController extends Notifier<SessionTabGroupState> {
     _place(session, target);
   }
 
+  /// 드래그한 탭 그룹 전체를 [target] 위치로 옮긴다. 멤버 순서와 소속은
+  /// 그대로다.
+  void dropTabGroup(String tabGroupId, SessionDropTarget target) {
+    final group = state.byId(tabGroupId);
+    if (group == null) return;
+    final workspaceGroupId = group.workspaceGroupId;
+    ref
+        .read(sessionManagerProvider.notifier)
+        .arrangeSessionsInGroup(
+          workspaceGroupId,
+          placeTabGroup(_placements(workspaceGroupId), tabGroupId, target),
+        );
+  }
+
   /// [workspaceGroupId]에서 멤버가 있는 탭 그룹. 아직 정리되지 않은 빈 그룹은
   /// 빼고 돌려준다.
   List<SessionTabGroup> groupsWithMembers(String workspaceGroupId) => [

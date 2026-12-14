@@ -34,6 +34,7 @@ class TerminalReplyOverlay extends StatefulWidget {
     this.aiConsentStore,
     this.inputActivity,
     this.autoReplyHistory,
+    this.automaticReplies = true,
     this.recapInputs,
     this.onOpened,
     this.onClosed,
@@ -49,6 +50,7 @@ class TerminalReplyOverlay extends StatefulWidget {
   final AiConsentStore? aiConsentStore;
   final Listenable? inputActivity;
   final TerminalAutoReplyHistory? autoReplyHistory;
+  final bool automaticReplies;
 
   /// 퍼피 ReCap에 보낼 세션 사용자 입력. 없으면 화면 출력만 요약한다.
   final TerminalRecapInputLoader? recapInputs;
@@ -130,7 +132,8 @@ class _TerminalReplyOverlayState extends State<TerminalReplyOverlay>
   }
 
   void _configureAutomatic() => _automatic.setEnabled(
-    _available &&
+    widget.automaticReplies &&
+        _available &&
         _configured &&
         widget.aiSettings?.autoReplySuggestions == true,
   );
@@ -203,6 +206,7 @@ class _TerminalReplyOverlayState extends State<TerminalReplyOverlay>
     }
     if (!_available) _recap.dismiss();
     if (!_available ||
+        (_automaticCard && !widget.automaticReplies) ||
         oldWidget.terminal != widget.terminal ||
         oldWidget.aiSettings != widget.aiSettings ||
         oldWidget.aiService != widget.aiService) {

@@ -28,6 +28,7 @@ class SyncMergeResult {
     required this.localChanges,
     required this.settingsFromRemote,
     required this.pushed,
+    this.insertOnly = false,
   });
 
   /// 병합 결과. 원격에 올릴 내용이자 로컬이 갖게 될 내용이다.
@@ -41,6 +42,9 @@ class SyncMergeResult {
 
   /// 원격과 달라진 항목 수(설정 묶음은 1개로 센다).
   final int pushed;
+
+  /// File transfers add missing rows and leave existing rows and deletions intact.
+  final bool insertOnly;
 
   /// 로컬에 반영되는 항목 수(설정 묶음은 1개로 센다).
   int get pulled =>

@@ -20,7 +20,11 @@ abstract interface class SyncSection {
   /// DB 트랜잭션 안에서 호출된다. 모든 섹션의 추가·수정이 삭제보다 먼저
   /// 끝나므로, 삭제는 다른 섹션의 최종 상태를 보고 판단할 수 있다. 실제로
   /// 쓴 행 수를 돌려준다(기기별 데이터라 건너뛴 레코드는 세지 않는다).
-  Future<int> applyUpserts(List<SyncRecord> records);
+  Future<int> applyUpserts(
+    List<SyncRecord> records, {
+    bool insertOnly = false,
+    Set<String>? createdSecretRefs,
+  });
 
   /// DB 트랜잭션 안에서 호출된다. 비밀값 삭제는 롤백할 수 없으므로
   /// [secretRefsToDelete]에 모아 두면 커밋 뒤에 지운다. 지운 행 수와, 참조
@@ -116,21 +120,38 @@ abstract class RowSyncSection<R> implements SyncSection {
   }
 
   @override
-  Future<int> applyUpserts(List<SyncRecord> records) async {
+  Future<int> applyUpserts(
+    List<SyncRecord> records, {
+    bool insertOnly = false,
+    Set<String>? createdSecretRefs,
+  }) async {
     if (records.isEmpty) return 0;
     var written = 0;
     final existing = {for (final row in await loadRows()) idOf(row): row};
     for (final record in records) {
       final current = existing[record.id];
-      if (current != null && !includes(current)) continue;
+      if (current != null && (insertOnly || !includes(current))) continue;
       if (!accepts(record)) continue;
       _validateReferences(record.data);
       final secret = record.data[kSyncSecretField];
       final ref = secretRefOfRecord(record);
       if (secret is String && ref != null) {
+        if (insertOnly) {
+          if (await secureStore.readSecret(ref) != null) {
+            throw StateError(
+              'Destination credential reference already exists.',
+            );
+          }
+          createdSecretRefs?.add(ref);
+        }
         await secureStore.writeSecret(ref, secret);
       }
-      await db.into(table).insertOnConflictUpdate(decode(record, current));
+      final row = decode(record, current);
+      if (insertOnly) {
+        await db.into(table).insert(row);
+      } else {
+        await db.into(table).insertOnConflictUpdate(row);
+      }
       written++;
     }
     return written;

@@ -329,6 +329,9 @@ next tool action(s). Keep actions minimal and high-confidence.
       final backgroundLabel = backgroundSessionIds.contains(session.id)
           ? ' · background task running'
           : '';
+      if (session case PersonaSessionPort(personaHint: final hint?)) {
+        buffer.writeln('Session ${session.id} · $hint');
+      }
       final name = session.displayName.replaceAll(RegExp(r'[\r\n]+'), ' ');
       buffer
         ..writeln(

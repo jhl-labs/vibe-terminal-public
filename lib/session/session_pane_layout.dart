@@ -41,7 +41,9 @@ class SessionPaneLayouts extends Notifier<Map<String, SessionPaneLayout>> {
       final decoded = await ref.read(paneLayoutRepositoryProvider).load();
       if (!ref.mounted) return;
       state = {
-        ...decoded,
+        // 지난 실행에서 세션을 닫아 비어 버린 칸은 다시 열지 않는다.
+        for (final MapEntry(:key, :value) in decoded.entries)
+          key: value.withoutEmptyPanes(),
         for (final id in _edited)
           if (state[id] != null) id: state[id]!,
       };

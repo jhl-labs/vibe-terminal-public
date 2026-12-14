@@ -13,6 +13,7 @@ import 'package:flutter/foundation.dart' show debugPrint;
 
 import '../agent/risk_classifier.dart';
 import '../session/session.dart';
+import '../session/session_persona.dart';
 import '../settings/app_settings.dart';
 import '../terminal/terminal_input_codec.dart';
 import 'ai_chat_service.dart';
@@ -477,7 +478,10 @@ class TerminalToolCallRunner {
         ),
         messages: conversation,
         cancelToken: cancelToken,
-        additionalSystemPrompt: TerminalToolPrompts.system(session.id),
+        additionalSystemPrompt: withPersona(
+          session.persona,
+          TerminalToolPrompts.system(session.id),
+        ),
       );
       String? parseFailure;
       final decision = TerminalToolDecision.tryParse(

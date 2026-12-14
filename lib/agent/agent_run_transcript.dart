@@ -1,3 +1,4 @@
+import '../ai/secret_masker.dart';
 import 'agent_models.dart';
 
 abstract final class AgentRunTranscript {
@@ -21,7 +22,9 @@ abstract final class AgentRunTranscript {
         ..writeln(_body(event).trimRight())
         ..writeln();
     }
-    return buffer.toString().trimRight();
+    // 복사한 기록은 다른 곳에 붙여 넣기 쉽다. 승인 요청의 화면 문맥처럼
+    // 터미널에서 온 글에 섞인 비밀 값을 가린다.
+    return maskTerminalSecrets(buffer.toString().trimRight());
   }
 
   static String _title(AgentEvent event) => switch (event) {

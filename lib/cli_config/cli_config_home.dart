@@ -266,7 +266,8 @@ class CliConfigHome {
   /// 사용자의 실제 CLI 설정이므로 원자적으로 바꾼다. 저장 중 프로세스가
   /// 죽어 파일이 잘리면 CLI 쪽 설정이 통째로 망가진다.
   void write(CliConfigEntry entry, String contents) {
-    writeFileAtomicallySync(File(entry.path), contents);
+    // 설정이 dotfiles 저장소로 가는 링크이거나 0600인 경우가 흔하다.
+    writeFileAtomicallySync(File(entry.path), contents, preserve: true);
   }
 
   /// 파일 섹션이 아직 없을 때 편집기에 채울 초기 내용.

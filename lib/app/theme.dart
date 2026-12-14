@@ -179,3 +179,15 @@ ThemeData buildVibeTerminalTheme() {
     visualDensity: VisualDensity.compact,
   );
 }
+
+/// 세션·분할 칸 머리줄의 낮은 아이콘 버튼. 데스크톱에서 머리줄 높이를 줄여
+/// 터미널에 자리를 더 준다.
+final compactPaneIconButtons = IconButtonThemeData(
+  style: IconButton.styleFrom(
+    iconSize: 16,
+    padding: const EdgeInsets.all(4),
+    minimumSize: const Size(28, 28),
+    maximumSize: const Size(32, 32),
+    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+  ),
+);

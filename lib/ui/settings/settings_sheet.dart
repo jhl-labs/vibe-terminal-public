@@ -1087,7 +1087,8 @@ class _AiSettingsTabState extends ConsumerState<_AiSettingsTab> {
             ),
             const SizedBox(height: 12),
             const Text(
-              'AI Chat은 명령을 직접 실행하지 않고, 현재 터미널 버퍼를 읽어 해석과 다음 행동 제안을 제공합니다.',
+              'AI 도우미는 설정한 AI 서비스로 터미널 화면을 분석하고 요청에 따라 입력을 보낼 수 있습니다. '
+              '터미널 대화는 세션의 페르소나와 메시지를 실행 중인 CLI에 직접 보냅니다.',
               style: TextStyle(color: VibeColors.onSurfaceDim, fontSize: 12),
             ),
           ],

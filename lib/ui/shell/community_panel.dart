@@ -1251,6 +1251,8 @@ class _ComposeCommunityDialogState extends State<_ComposeCommunityDialog> {
   Widget build(BuildContext context) {
     return AlertDialog(
       title: Text(widget.title),
+      // 화면이 낮거나 키보드가 올라와도 작성 버튼이 밀려나지 않게 한다.
+      scrollable: true,
       content: SizedBox(
         width: 520,
         child: Column(
@@ -1323,6 +1325,8 @@ class _ComposeDiscussionDialogState extends State<_ComposeDiscussionDialog> {
   Widget build(BuildContext context) {
     return AlertDialog(
       title: const Text('새 Discussion'),
+      // 화면이 낮거나 키보드가 올라와도 작성 버튼이 밀려나지 않게 한다.
+      scrollable: true,
       content: SizedBox(
         width: 520,
         child: Column(

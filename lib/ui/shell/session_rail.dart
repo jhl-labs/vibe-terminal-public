@@ -1,8 +1,10 @@
+import 'session_sort_menu.dart';
 import 'session_close_dialog.dart';
 import '../common/device_aware_draggable.dart';
 import '../settings/terminal_preferences_editor.dart';
 import '../../session/session_pane_layout.dart';
 import 'panes/pane_preset_icon.dart';
+import 'shell_tooltip.dart';
 import 'dart:async';
 
 import 'package:flutter/gestures.dart' show kTouchSlop;
@@ -10,9 +12,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../agent/agent_launcher.dart';
+import '../../agent/agent_chat_notifier.dart';
+import '../../agent/agent_session_link.dart';
 import '../../agent/autopilot/autopilot_controller.dart';
 import '../../agent/autopilot/autopilot_state.dart';
+import '../../ai/secret_masker.dart';
 import '../../app/app_edition.dart';
 import '../../app/app_version.dart';
 import '../../app/theme.dart';
@@ -20,11 +24,16 @@ import '../../app/update_notifier.dart';
 import '../../session/session.dart';
 import '../../session/session_activity.dart';
 import '../../session/session_attention.dart';
+import '../../session/session_content_search.dart';
 import '../../session/session_group.dart';
 import '../../state/providers.dart';
 import 'agent_brand.dart';
+import 'command_palette.dart';
+import 'rail_items.dart';
+import 'right_panel_tools.dart';
 import 'release_notes_dialog.dart';
 import '../../session/server_work_tabs.dart';
+import 'session_attention_picker.dart';
 import 'session_group_manager.dart';
 import 'session_status_indicators.dart';
 import 'session_info_tooltip.dart';
@@ -40,18 +49,16 @@ class SessionRail extends ConsumerWidget {
     required this.onNewSession,
     required this.onDuplicateSession,
     required this.onOpenSettings,
-    this.onOpenAgentWorktrees,
+    this.onImportSessions,
     this.width = 264,
     this.onCollapse,
     this.onSessionSelected,
     this.onBulk,
-    this.onPreviousSession,
-    this.onNextSession,
   });
 
   final VoidCallback onNewSession;
   final Future<void> Function(SessionInfo session) onDuplicateSession;
-  final VoidCallback? onOpenAgentWorktrees;
+  final VoidCallback? onImportSessions;
   final VoidCallback onOpenSettings;
   final double width;
   final VoidCallback? onCollapse;
@@ -62,10 +69,6 @@ class SessionRail extends ConsumerWidget {
 
   /// 여러 세션 조작(일괄 닫기 등). null이면 헤더에 버튼을 두지 않는다.
   final VoidCallback? onBulk;
-
-  /// 목록 순서로 이전/다음 세션을 활성화한다. 세션 전환은 그룹(작업공간)
-  /// 관점의 조작이라 세션 그룹 선택기 옆에 둔다. null이면 비활성화한다.
-  final VoidCallback? onPreviousSession, onNextSession;
 
   RelativeRect _menuPosition(BuildContext context, Offset globalPosition) {
     final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
@@ -93,52 +96,62 @@ class SessionRail extends ConsumerWidget {
         side: const BorderSide(color: VibeColors.borderSoft),
       ),
       items: [
-        ..._autopilotMenuItems(ref, session),
+        // 1. 세션 자체를 다루는 기본 동작(가장 자주 쓰는 순).
+        _SessionMenuItem(
+          value: _SessionAction.rename,
+          icon: Icons.edit_outlined,
+          label: '이름 변경',
+        ),
         _SessionMenuItem(
           value: _SessionAction.duplicate,
           icon: Icons.copy_all_outlined,
           label: '복제',
         ),
-        if (ref.read(sessionGroupProvider).groups.length > 1)
+        // 2. 위치 이동: 세션 그룹(작업공간) → 탭 그룹 순, 그리고 목록 정렬.
+        ..._withDivider([
+          ..._groupingMenuItems(ref, session),
           _SessionMenuItem(
-            value: _SessionAction.moveGroup,
-            icon: Icons.drive_file_move_outline,
-            label: '그룹 이동',
+            key: const ValueKey('session-menu-sort'),
+            value: _SessionAction.sort,
+            icon: Icons.sort,
+            label: '이 그룹 세션 정렬…',
           ),
-        ..._tabGroupMenuItems(ref, session),
+        ]),
+        // 3. Agent 관련.
+        ..._withDivider(_agentMenuItems(ref, session)),
+        // 4. 서버 쪽 상태 조회.
+        ..._withDivider(_remoteMenuItems(session)),
+        // 5. 설정.
+        const PopupMenuDivider(),
         _SessionMenuItem(
           value: _SessionAction.terminalSettings,
           icon: Icons.palette_outlined,
-          label: '세션 폰트·테마 설정',
+          label: '이 세션 폰트·테마 설정',
         ),
         _SessionMenuItem(
           value: _SessionAction.hostTerminalDefaults,
           icon: Icons.dns_outlined,
           label: '호스트 기본 터미널 설정',
         ),
-        _SessionMenuItem(
-          value: _SessionAction.rename,
-          icon: Icons.edit_outlined,
-          label: '이름 변경',
-        ),
-        if (session.host.keepsRemoteSession &&
-            session.status == SessionStatus.connected &&
-            !session.fellBackToDirectSsh)
-          _SessionMenuItem(
-            value: _SessionAction.remoteSessions,
-            icon: Icons.inventory_2_outlined,
-            label: '서버 작업 보관함',
-          ),
+        // 6. 파괴적 동작은 맨 아래.
+        const PopupMenuDivider(),
         _SessionMenuItem(
           value: _SessionAction.close,
           icon: Icons.close,
-          label: '닫기',
+          label: '세션 닫기',
         ),
       ],
     );
     if (action == null || !context.mounted) return;
 
     switch (action) {
+      case _SessionAction.askAiChat:
+        _selectSession(ref, session);
+        ref.read(rightPanelProvider.notifier).open(RightPanelTool.aiChat);
+      case _SessionAction.handToAgentChat:
+        _selectSession(ref, session);
+        prepareAgentChatHandoff(ref, sessionIds: [session.id]);
+        ref.read(rightPanelProvider.notifier).open(RightPanelTool.agentChat);
       case _SessionAction.toggleAutopilot:
         ref.read(agentAutopilotProvider.notifier).toggle(session.id);
       case _SessionAction.toggleAutopilotNotifyOnly:
@@ -188,6 +201,15 @@ class SessionRail extends ConsumerWidget {
               .read(sessionTabGroupProvider.notifier)
               .moveToGroup(session.id, targetId);
         }
+      case _SessionAction.sort:
+        final order = await showSessionSortMenu(
+          context,
+          _menuPosition(context, globalPosition),
+          title: '세션 그룹 안 정렬',
+        );
+        if (order != null) {
+          sortWorkspaceSessions(ref, session.groupId, order);
+        }
       case _SessionAction.removeFromTabGroup:
         ref.read(sessionTabGroupProvider.notifier).removeFromGroup(session.id);
       case _SessionAction.terminalSettings:
@@ -206,21 +228,42 @@ class SessionRail extends ConsumerWidget {
   }
 
   /// 세션이 속한 작업공간에서 옮겨 갈 수 있는(현재 소속이 아닌) 탭 그룹.
-  List<SessionTabGroup> _otherTabGroups(WidgetRef ref, SessionInfo session) => [
-    for (final group
-        in ref
-            .read(sessionTabGroupProvider.notifier)
-            .groupsWithMembers(session.groupId))
-      if (group.id != session.tabGroupId) group,
-  ];
+  List<SessionTabGroup> _otherTabGroups(WidgetRef ref, SessionInfo session) {
+    final withSessions = ref
+        .read(sessionTabGroupProvider.notifier)
+        .groupsWithMembers(session.groupId)
+        .map((group) => group.id)
+        .toSet();
+    return [
+      for (final group
+          in ref.read(sessionTabGroupProvider).inWorkspace(session.groupId))
+        if (group.id != session.tabGroupId && withSessions.contains(group.id))
+          group,
+    ];
+  }
 
-  List<PopupMenuEntry<_SessionAction>> _tabGroupMenuItems(
+  /// 항목이 있을 때만 앞에 구분선을 붙인다. 빈 묶음 때문에 구분선이 겹치지
+  /// 않도록 한다.
+  List<PopupMenuEntry<_SessionAction>> _withDivider(
+    List<PopupMenuEntry<_SessionAction>> items,
+  ) => items.isEmpty ? const [] : [const PopupMenuDivider(), ...items];
+
+  /// 세션의 위치를 바꾸는 항목. 상단 드롭다운의 "세션 그룹"과 목록 안의
+  /// "탭 그룹"을 라벨에 명시해 두 그룹 개념이 섞이지 않게 한다.
+  List<PopupMenuEntry<_SessionAction>> _groupingMenuItems(
     WidgetRef ref,
     SessionInfo session,
   ) {
     final grouped =
         ref.read(sessionTabGroupProvider).byId(session.tabGroupId) != null;
     return [
+      if (ref.read(sessionGroupProvider).groups.length > 1)
+        _SessionMenuItem(
+          key: const ValueKey('session-move-to-session-group'),
+          value: _SessionAction.moveGroup,
+          icon: Icons.drive_file_move_outline,
+          label: '세션 그룹 이동…',
+        ),
       _SessionMenuItem(
         key: const ValueKey('session-add-to-new-tab-group'),
         value: _SessionAction.addToNewTabGroup,
@@ -244,6 +287,50 @@ class SessionRail extends ConsumerWidget {
     ];
   }
 
+  List<PopupMenuEntry<_SessionAction>> _agentMenuItems(
+    WidgetRef ref,
+    SessionInfo session,
+  ) => [..._chatMenuItems(ref, session), ..._autopilotMenuItems(ref, session)];
+
+  /// 이 세션을 들고 AI Chat·Agent Chat으로 바로 넘어가는 항목. 빌드와 설정에서
+  /// 쓸 수 있는 도구만 보인다.
+  List<PopupMenuEntry<_SessionAction>> _chatMenuItems(
+    WidgetRef ref,
+    SessionInfo session,
+  ) {
+    final tools = allRightPanelToolsForBuild(ref.read(buildFeaturesProvider));
+    return [
+      if (tools.contains(RightPanelTool.aiChat))
+        _SessionMenuItem(
+          key: const ValueKey('session-menu-ask-ai'),
+          value: _SessionAction.askAiChat,
+          icon: Icons.auto_awesome,
+          label: 'AI Chat에서 이 세션 묻기',
+        ),
+      if (tools.contains(RightPanelTool.agentChat) &&
+          session.status == SessionStatus.connected)
+        _SessionMenuItem(
+          key: const ValueKey('session-menu-hand-to-agent'),
+          value: _SessionAction.handToAgentChat,
+          icon: Icons.hub_outlined,
+          label: 'Agent Chat에 맡기기',
+          detail: '이 세션을 범위로 목표를 시작',
+        ),
+    ];
+  }
+
+  List<PopupMenuEntry<_SessionAction>> _remoteMenuItems(SessionInfo session) =>
+      [
+        if (session.host.keepsRemoteSession &&
+            session.status == SessionStatus.connected &&
+            !session.fellBackToDirectSsh)
+          _SessionMenuItem(
+            value: _SessionAction.remoteSessions,
+            icon: Icons.inventory_2_outlined,
+            label: '서버 작업 보관함',
+          ),
+      ];
+
   void _activateGroup(WidgetRef ref, String groupId) {
     ref.read(serverWorkTabsProvider.notifier).showTerminal();
     ref.read(sessionGroupProvider.notifier).setActive(groupId);
@@ -266,27 +353,68 @@ class SessionRail extends ConsumerWidget {
         );
   }
 
-  void _activateNextAttentionSession(
-    WidgetRef ref,
-    List<SessionInfo> sessions,
-    Map<String, SessionAttention> attention,
-  ) {
-    final candidates = [
-      for (final state in SessionAttentionState.values)
-        if (state == SessionAttentionState.blocked ||
-            state == SessionAttentionState.done)
-          for (final session in sessions)
-            if (attention[session.id]?.state == state) session,
-    ];
-    if (candidates.isEmpty) return;
-    final currentId = ref.read(activeSessionIdProvider);
-    final currentIndex = candidates.indexWhere(
-      (session) => session.id == currentId,
-    );
-    final target = candidates[(currentIndex + 1) % candidates.length];
-    ref.read(sessionGroupProvider.notifier).setActive(target.groupId);
-    ref.read(activeSessionIdProvider.notifier).set(target.id);
+  void _selectSession(WidgetRef ref, SessionInfo session) {
+    ref.read(serverWorkTabsProvider.notifier).showTerminal();
+    if (ref.read(sessionGroupProvider).activeGroupId != session.groupId) {
+      ref.read(sessionGroupProvider.notifier).setActive(session.groupId);
+    }
+    ref.read(activeSessionIdProvider.notifier).set(session.id);
     onSessionSelected?.call();
+  }
+
+  Future<void> _searchSessions(BuildContext context, WidgetRef ref) {
+    final groups = {
+      for (final group in ref.read(sessionGroupProvider).groups)
+        group.id: group.name,
+    };
+    final sessions = ref.read(sessionManagerProvider);
+    return showVibeCommandPalette(
+      context,
+      [
+        for (final session in sessions)
+          CommandPaletteEntry(
+            id: 'session-search-${session.id}',
+            label: session.displayName,
+            description:
+                '${groups[session.groupId] ?? session.groupId} · '
+                '${session.host.endpointLabel}',
+            keywords: [
+              session.host.alias,
+              if (session.persona case final persona?) persona.name,
+            ],
+            icon: Icons.terminal,
+            onSelected: () {
+              if (!context.mounted) return;
+              final current = ref
+                  .read(sessionManagerProvider)
+                  .where((candidate) => candidate.id == session.id)
+                  .firstOrNull;
+              if (current != null) _selectSession(ref, current);
+            },
+          ),
+      ],
+      searchHint: '세션 이름, 호스트, 로그 내용 검색…',
+      searchContent: (query, isCanceled) async {
+        if (!context.mounted) {
+          return (previews: const <String, String>{}, incomplete: false);
+        }
+        final matches = await searchSessionContents(
+          sessions,
+          () => ref.read(sessionLogRepositoryProvider),
+          query,
+          isCanceled: () => !context.mounted || isCanceled(),
+        );
+        return (
+          previews: {
+            for (final entry in matches.previews.entries)
+              'session-search-${entry.key}': entry.value,
+          },
+          incomplete: matches.incomplete,
+        );
+      },
+      emptyMessage: '일치하는 세션이 없습니다.',
+      shortcutHint: null,
+    );
   }
 
   Future<void> _openGroupManager(
@@ -317,7 +445,7 @@ class SessionRail extends ConsumerWidget {
             content: DropdownButtonFormField<String>(
               initialValue: selectedGroupId,
               isExpanded: true,
-              decoration: const InputDecoration(labelText: '대상 그룹'),
+              decoration: const InputDecoration(labelText: '대상 세션 그룹'),
               dropdownColor: VibeColors.surfaceHigh,
               items: [
                 for (final group in groups)
@@ -442,11 +570,6 @@ class SessionRail extends ConsumerWidget {
       for (final session in allSessions)
         if (session.groupId == activeGroupId) session,
     ];
-    final tabBlocks = buildSessionTabBlocks(
-      sessions,
-      tabGroupOf: (session) => session.tabGroupId,
-      groups: ref.watch(sessionTabGroupProvider).mapForWorkspace(activeGroupId),
-    );
     final activeId = ref.watch(activeSessionIdProvider);
     final archiveState = ref.watch(serverWorkTabsProvider);
     final archiveTabs = archiveState.tabs.where(
@@ -457,7 +580,7 @@ class SessionRail extends ConsumerWidget {
         if (tab.connection(allSessions) case final connection?)
           _ServerWorkTabTile(
             key: ValueKey('server-work-tab-${tab.id}'),
-            hostAlias: connection.host.alias,
+            hostAliases: [connection.host.alias],
             selected: archiveState.activeId == tab.id,
             busy: archiveState.busyIds.contains(tab.id),
             onTap: () {
@@ -469,6 +592,29 @@ class SessionRail extends ConsumerWidget {
                 ref.read(serverWorkTabsProvider.notifier).close(tab.id),
           ),
     ];
+    // 서버 작업 보관함은 세션 목록 아래에 고정한다.
+    final pageTiles = archiveTiles;
+    final tabGroups = ref
+        .watch(sessionTabGroupProvider)
+        .mapForWorkspace(activeGroupId);
+    final sessionOrder = [
+      for (final session in sessions)
+        SessionPlacement(
+          session.id,
+          tabGroups.containsKey(session.tabGroupId) ? session.tabGroupId : null,
+        ),
+    ];
+    final railTabGroups = {
+      for (final placement in sessionOrder) placement.id: placement.tabGroupId,
+    };
+    final railItems = {
+      for (final session in sessions) session.id: RailItem.session(session),
+    };
+    final tabBlocks = buildSessionTabBlocks(
+      [for (final placement in sessionOrder) ?railItems[placement.id]],
+      tabGroupOf: (item) => railTabGroups[item.id],
+      groups: tabGroups,
+    );
     final sessionCounts = <String, int>{};
     for (final session in allSessions) {
       sessionCounts.update(
@@ -478,17 +624,6 @@ class SessionRail extends ConsumerWidget {
       );
     }
 
-    // 사용자 정의 앱이 없는 빌드에서는 비어 있는 "앱 세션" 그룹을 감춘다.
-    // 그룹 정규화(normalizeSessionGroups)는 건드리지 않고 표시만 거른다.
-    final hideAppsGroup = (sessionCounts[appsSessionGroupId] ?? 0) == 0;
-    final visibleGroups = [
-      for (final group in groupState.groups)
-        if (!(hideAppsGroup && group.id == appsSessionGroupId)) group,
-    ];
-    final displayGroupId = hideAppsGroup && activeGroupId == appsSessionGroupId
-        ? defaultSessionGroupId
-        : activeGroupId;
-
     return Container(
       width: width,
       color: VibeColors.surface,
@@ -497,20 +632,19 @@ class SessionRail extends ConsumerWidget {
           children: [
             _RailHeader(onOpenSettings: onOpenSettings, onCollapse: onCollapse),
             _GroupSelector(
-              groups: visibleGroups,
-              activeGroupId: displayGroupId,
+              groups: groupState.groups,
+              activeGroupId: activeGroupId,
               sessionCounts: sessionCounts,
               onChanged: (groupId) => _activateGroup(ref, groupId),
-              onManageGroups: () => _openGroupManager(context, ref, {
-                if (hideAppsGroup) appsSessionGroupId,
-              }),
+              onManageGroups: () => _openGroupManager(context, ref, {}),
             ),
             _RailToolbar(
               onNewSession: onNewSession,
               onBulk: onBulk,
-              onPreviousSession: onPreviousSession,
-              onNextSession: onNextSession,
-              onOpenAgentWorktrees: onOpenAgentWorktrees,
+              onSearchSessions: allSessions.isEmpty
+                  ? null
+                  : () => unawaited(_searchSessions(context, ref)),
+              onImportSessions: onImportSessions,
             ),
             Consumer(
               builder: (context, summaryRef, child) {
@@ -521,15 +655,17 @@ class SessionRail extends ConsumerWidget {
                       allSessions
                           .where(
                             (s) =>
+                                s.status == SessionStatus.connected &&
                                 attention[s.id]?.state ==
-                                SessionAttentionState.blocked,
+                                    SessionAttentionState.blocked,
                           )
                           .length,
                       allSessions
                           .where(
                             (s) =>
+                                s.status == SessionStatus.connected &&
                                 attention[s.id]?.state ==
-                                SessionAttentionState.done,
+                                    SessionAttentionState.done,
                           )
                           .length,
                     ),
@@ -541,10 +677,10 @@ class SessionRail extends ConsumerWidget {
                 return _AttentionSummary(
                   blockedCount: counts.$1,
                   doneCount: counts.$2,
-                  onTap: () => _activateNextAttentionSession(
+                  onTap: () => showSessionAttentionPicker(
+                    railContext,
                     ref,
-                    allSessions,
-                    ref.read(sessionAttentionProvider),
+                    onSelected: (session) => _selectSession(ref, session),
                   ),
                 );
               },
@@ -555,15 +691,26 @@ class SessionRail extends ConsumerWidget {
                 builder: (context, constraints) => Column(
                   children: [
                     Expanded(
-                      child: sessions.isEmpty
+                      child: tabBlocks.isEmpty
                           ? const _EmptyRail()
                           : _SessionList(
                               groupId: activeGroupId,
                               blocks: tabBlocks,
+                              // 접힌 탭 그룹에서도 보여 줄 활성 항목.
                               activeSessionId: activeId,
-                              onDrop: (sessionId, target) => ref
+                              onDrop: (id, target) => ref
                                   .read(sessionTabGroupProvider.notifier)
-                                  .dropSession(sessionId, target),
+                                  .dropSession(id, target),
+                              onDropGroup: (id, target) => ref
+                                  .read(sessionTabGroupProvider.notifier)
+                                  .dropTabGroup(id, target),
+                              onShowGroupMenu: (group, position) =>
+                                  showSessionTabGroupMenu(
+                                    railContext,
+                                    ref,
+                                    group,
+                                    position,
+                                  ),
                               headerBuilder: (context, block, highlighted) =>
                                   Consumer(
                                     builder: (context, headerRef, child) =>
@@ -571,6 +718,9 @@ class SessionRail extends ConsumerWidget {
                                           group: block.group,
                                           memberCount: block.members.length,
                                           highlighted: highlighted,
+                                          // 터치 길게 누르기는 그룹 드래그가
+                                          // 받고, 움직이지 않고 떼면 메뉴를 연다.
+                                          longPressOpensMenu: false,
                                           summaryState: headerRef.watch(
                                             sessionAttentionProvider.select(
                                               (
@@ -633,6 +783,20 @@ class SessionRail extends ConsumerWidget {
                                           (attention) => attention[s.id],
                                         ),
                                       ),
+                                      aiChatActivity: tileRef.watch(
+                                        aiChatActivityProvider.select(
+                                          (activity) => activity[s.id],
+                                        ),
+                                      ),
+                                      agentLink: tileRef.watch(
+                                        agentChatProvider.select(
+                                          (loop) =>
+                                              agentSessionLinkFor(loop, s.id),
+                                        ),
+                                      ),
+                                      onOpenAgentChat: () => ref
+                                          .read(rightPanelProvider.notifier)
+                                          .open(RightPanelTool.agentChat),
                                       aiConfigured: tileRef.watch(
                                         appSettingsProvider.select(
                                           (s) => s.ai.isConfigured,
@@ -646,19 +810,7 @@ class SessionRail extends ConsumerWidget {
                                               : null,
                                         ),
                                       ),
-                                      onTap: () {
-                                        ref
-                                            .read(
-                                              serverWorkTabsProvider.notifier,
-                                            )
-                                            .showTerminal();
-                                        ref
-                                            .read(
-                                              activeSessionIdProvider.notifier,
-                                            )
-                                            .set(s.id);
-                                        onSessionSelected?.call();
-                                      },
+                                      onTap: () => _selectSession(ref, s),
                                       onShowMenu: (position) =>
                                           _showSessionMenu(
                                             railContext,
@@ -677,11 +829,11 @@ class SessionRail extends ConsumerWidget {
                               ),
                             ),
                     ),
-                    if (archiveTiles.isNotEmpty)
+                    if (pageTiles.isNotEmpty)
                       _ServerWorkTabsFooter(
                         groupId: activeGroupId,
                         maxHeight: constraints.maxHeight * 0.4,
-                        tabs: archiveTiles,
+                        tabs: pageTiles,
                       ),
                   ],
                 ),
@@ -756,6 +908,8 @@ class _SessionRenameDialogState extends State<_SessionRenameDialog> {
 }
 
 enum _SessionAction {
+  askAiChat,
+  handToAgentChat,
   terminalSettings,
   hostTerminalDefaults,
   toggleAutopilot,
@@ -766,6 +920,7 @@ enum _SessionAction {
   moveToTabGroup,
   removeFromTabGroup,
   rename,
+  sort,
   remoteSessions,
   close,
 }
@@ -886,14 +1041,14 @@ class _GroupSelector extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+      padding: const EdgeInsets.fromLTRB(10, 0, 10, 6),
       child: Row(
         children: [
           Expanded(
             child: Tooltip(
               message: '세션 그룹 선택',
               child: Container(
-                height: 38,
+                height: 32,
                 padding: const EdgeInsets.symmetric(horizontal: 10),
                 decoration: BoxDecoration(
                   color: VibeColors.surfaceHigh,
@@ -934,7 +1089,7 @@ class _GroupSelector extends StatelessWidget {
             ),
           ),
           Tooltip(
-            message: '그룹 관리',
+            message: '세션 그룹 관리',
             child: SizedBox.square(
               dimension: 38,
               child: IconButton(
@@ -950,28 +1105,24 @@ class _GroupSelector extends StatelessWidget {
   }
 }
 
-/// 세션 그룹 선택기 바로 아래에 두는 도구 모음. 새 세션 만들기, 여러 세션
-/// 조작, 이전/다음 세션 전환, Agent 작업공간 열기를 아이콘 한 줄로 모아
-/// 하단 전용 버튼(예전 "새 세션" 풀폭 버튼)을 대신한다.
+/// 열린 세션 찾기와 연결 관리 동작을 세션 목록 위에 모아 둔다.
 class _RailToolbar extends StatelessWidget {
   const _RailToolbar({
     required this.onNewSession,
     this.onBulk,
-    this.onPreviousSession,
-    this.onNextSession,
-    this.onOpenAgentWorktrees,
+    this.onSearchSessions,
+    this.onImportSessions,
   });
 
   final VoidCallback onNewSession;
   final VoidCallback? onBulk;
-  final VoidCallback? onPreviousSession;
-  final VoidCallback? onNextSession;
-  final VoidCallback? onOpenAgentWorktrees;
+  final VoidCallback? onSearchSessions;
+  final VoidCallback? onImportSessions;
 
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(6, 0, 6, 10),
+      padding: const EdgeInsets.fromLTRB(6, 0, 6, 4),
       child: Row(
         children: [
           _RailToolbarButton(
@@ -987,23 +1138,17 @@ class _RailToolbar extends StatelessWidget {
             onPressed: onBulk,
           ),
           _RailToolbarButton(
-            key: const ValueKey('rail-toolbar-prev'),
-            tooltip: '이전 세션',
-            icon: Icons.keyboard_arrow_up,
-            onPressed: onPreviousSession,
+            key: const ValueKey('rail-toolbar-session-search'),
+            tooltip: '세션 검색',
+            icon: Icons.search,
+            onPressed: onSearchSessions,
           ),
-          _RailToolbarButton(
-            key: const ValueKey('rail-toolbar-next'),
-            tooltip: '다음 세션',
-            icon: Icons.keyboard_arrow_down,
-            onPressed: onNextSession,
-          ),
-          if (onOpenAgentWorktrees != null)
+          if (onImportSessions != null)
             _RailToolbarButton(
-              key: const ValueKey('rail-toolbar-agent-worktrees'),
+              key: const ValueKey('rail-toolbar-import-sessions'),
               tooltip: 'Agent 작업공간',
-              icon: Icons.account_tree_outlined,
-              onPressed: onOpenAgentWorktrees,
+              icon: Icons.dns_outlined,
+              onPressed: onImportSessions,
             ),
         ],
       ),
@@ -1026,9 +1171,13 @@ class _RailToolbarButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Expanded(
-      child: Tooltip(
+      child: ShellTooltip(
         message: tooltip,
-        child: IconButton(onPressed: onPressed, icon: Icon(icon, size: 19)),
+        child: IconButton(
+          onPressed: onPressed,
+          visualDensity: VisualDensity.compact,
+          icon: Icon(icon, size: 18),
+        ),
       ),
     );
   }
@@ -1169,7 +1318,7 @@ class _RailHeader extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final pendingUpdate = ref.watch(pendingUpdateProvider);
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
+      padding: const EdgeInsets.fromLTRB(14, 8, 8, 6),
       child: Row(
         children: [
           const Icon(Icons.terminal, color: VibeColors.accent, size: 22),
@@ -1189,9 +1338,11 @@ class _RailHeader extends ConsumerWidget {
                   ),
                 ),
                 const SizedBox(height: 2),
+                // 에디션과 버전. 빌드 번호 등 상세는 설정 > About.
                 Row(
                   children: [
                     Flexible(
+                      // 클릭하면 릴리즈 노트를 연다.
                       child: GestureDetector(
                         behavior: HitTestBehavior.opaque,
                         onTap: AppEdition.current == AppEdition.core
@@ -1281,7 +1432,7 @@ class _AttentionSummary extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+      padding: const EdgeInsets.fromLTRB(10, 0, 10, 6),
       child: Material(
         color: VibeColors.surfaceHigh,
         borderRadius: BorderRadius.circular(7),
@@ -1290,7 +1441,7 @@ class _AttentionSummary extends StatelessWidget {
           onTap: onTap,
           borderRadius: BorderRadius.circular(7),
           child: Container(
-            height: 36,
+            height: 30,
             padding: const EdgeInsets.symmetric(horizontal: 10),
             decoration: BoxDecoration(
               border: Border.all(color: VibeColors.borderSoft),
@@ -1359,22 +1510,25 @@ class _AttentionCount extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Tooltip(
-      message: tooltip,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 13, color: color),
-          const SizedBox(width: 2),
-          Text(
-            '$count',
-            style: TextStyle(
-              color: color,
-              fontSize: 11,
-              fontWeight: FontWeight.w900,
+    return Semantics(
+      container: true,
+      child: Tooltip(
+        message: tooltip,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 13, color: color),
+            const SizedBox(width: 2),
+            Text(
+              '$count',
+              style: TextStyle(
+                color: color,
+                fontSize: 11,
+                fontWeight: FontWeight.w900,
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -1390,6 +1544,9 @@ class _SessionTile extends StatefulWidget {
     required this.busy,
     required this.attention,
     this.autopilot,
+    this.aiChatActivity,
+    this.agentLink,
+    this.onOpenAgentChat,
     this.aiConfigured = true,
     required this.onTap,
     required this.onShowMenu,
@@ -1409,6 +1566,13 @@ class _SessionTile extends StatefulWidget {
 
   /// Agent 자율사용이 켜진 세션의 상태. 꺼져 있으면 null.
   final AutopilotState? autopilot;
+
+  /// 이 세션 AI Chat의 생각 중·새 답변·실패 상태. 없으면 null.
+  final AiChatActivity? aiChatActivity;
+
+  /// 진행 중인 Agent Chat 실행이 이 세션을 맡고 있을 때의 상태.
+  final AgentSessionLink? agentLink;
+  final VoidCallback? onOpenAgentChat;
   final bool aiConfigured;
 
   final VoidCallback onTap;
@@ -1441,143 +1605,193 @@ class _SessionTileState extends State<_SessionTile> {
   /// 드래그하면 레일 안에서 순서 변경, 터미널 칸에서 분할 배치를 한다([_SessionList]).
   Widget _buildCompact() {
     final host = widget.session.host;
+    final platform = Theme.of(context).platform;
+    // 터치 기기에는 hover가 없으므로 버튼을 늘 보인다.
+    final touch =
+        platform == TargetPlatform.android || platform == TargetPlatform.iOS;
+    final showActions = touch || _hovering || widget.selected || _expanded;
     return MouseRegion(
       onEnter: (_) => setState(() => _hovering = true),
       onExit: (_) => setState(() => _hovering = false),
       child: Material(
         color: widget.selected
             ? VibeColors.surfacePressed
-            : VibeColors.surfaceHigh,
-        borderRadius: BorderRadius.circular(8),
+            : _hovering
+            ? VibeColors.surfaceHigh
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(6),
+        clipBehavior: Clip.antiAlias,
         child: InkWell(
-          borderRadius: BorderRadius.circular(8),
           onTap: widget.onTap,
           onSecondaryTapDown: (details) =>
               unawaited(widget.onShowMenu(details.globalPosition)),
           child: Container(
+            // 선택한 세션은 왼쪽 강조 막대로 표시한다. 테두리 상자를 없애
+            // 행 높이와 여백을 줄였다.
             decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(
-                color: widget.selected
-                    ? VibeColors.accent
-                    : VibeColors.borderSoft,
+              border: Border(
+                left: BorderSide(
+                  color: widget.selected
+                      ? VibeColors.accent
+                      : Colors.transparent,
+                  width: 3,
+                ),
               ),
             ),
-            padding: const EdgeInsets.fromLTRB(10, 4, 4, 4),
+            padding: const EdgeInsets.fromLTRB(7, 2, 2, 2),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  children: [
-                    Container(
-                      width: 8,
-                      height: 8,
-                      decoration: BoxDecoration(
-                        color: widget.statusColor,
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                    if (AgentBrand.forHint(widget.attention?.agentHint)
-                        case final brand?) ...[
-                      const SizedBox(width: 6),
-                      AgentBrandBadge(brand: brand),
-                    ],
-                    if (widget.session.appId != null) ...[
-                      const SizedBox(width: 6),
-                      Tooltip(
-                        message: '앱 세션',
-                        child: Icon(
-                          Icons.apps_outlined,
-                          key: Key('session-app-badge-${widget.session.id}'),
-                          size: 16,
-                          color: VibeColors.onSurfaceDim,
+                // 서로 다른 Tooltip의 접근성 앵커가 한 노드로 병합되면
+                // Windows AXTree에 고아 노드가 전달된다(flutter/flutter#182444).
+                // 이름·상태·버튼을 각각의 자식으로 유지한다.
+                Semantics(
+                  container: true,
+                  explicitChildNodes: true,
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          color: widget.statusColor,
+                          shape: BoxShape.circle,
                         ),
                       ),
-                    ],
-                    if (widget.paneNumber > 0 && _hovering) ...[
-                      Tooltip(
-                        message: '분할 창 ${widget.paneNumber}번에 열려 있음',
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 4,
-                            vertical: 1,
+                      if (AgentBrand.forHint(widget.attention?.agentHint)
+                          case final brand?) ...[
+                        const SizedBox(width: 6),
+                        AgentBrandBadge(brand: brand),
+                      ],
+                      if (widget.session.appId != null) ...[
+                        const SizedBox(width: 6),
+                        Tooltip(
+                          message: '앱 세션',
+                          child: Icon(
+                            Icons.apps_outlined,
+                            key: Key('session-app-badge-${widget.session.id}'),
+                            size: 16,
+                            color: VibeColors.onSurfaceDim,
                           ),
-                          decoration: BoxDecoration(
-                            color: VibeColors.statusConnected.withValues(
-                              alpha: 0.15,
+                        ),
+                      ],
+                      if (widget.paneNumber > 0 && _hovering) ...[
+                        Tooltip(
+                          message: '분할 창 ${widget.paneNumber}번에 열려 있음',
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                              vertical: 1,
                             ),
-                            borderRadius: BorderRadius.circular(3),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(
-                                Icons.view_column_outlined,
-                                size: 11,
-                                color: VibeColors.statusConnected,
+                            decoration: BoxDecoration(
+                              color: VibeColors.statusConnected.withValues(
+                                alpha: 0.15,
                               ),
-                              const SizedBox(width: 2),
-                              Text(
-                                '${widget.paneNumber}',
-                                style: const TextStyle(
+                              borderRadius: BorderRadius.circular(3),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(
+                                  Icons.view_column_outlined,
+                                  size: 11,
                                   color: VibeColors.statusConnected,
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.w800,
                                 ),
-                              ),
-                            ],
+                                const SizedBox(width: 2),
+                                Text(
+                                  '${widget.paneNumber}',
+                                  style: const TextStyle(
+                                    color: VibeColors.statusConnected,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                      ],
+                      const SizedBox(width: 4),
+                      Expanded(
+                        // 이름 영역에만 정보 툴팁을 둔다. 작은 버튼의 툴팁과
+                        // 겹치지 않게 하기 위해서다.
+                        child: SessionInfoTooltip(
+                          session: widget.session,
+                          attention: widget.attention,
+                          child: Text(
+                            widget.session.displayName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: widget.selected
+                                  ? VibeColors.onSurface
+                                  : VibeColors.onSurfaceMuted,
+                              fontWeight: widget.selected
+                                  ? FontWeight.w700
+                                  : FontWeight.w600,
+                              fontSize: 12.5,
+                            ),
                           ),
                         ),
                       ),
-                      const SizedBox(width: 6),
+                      // 평소에는 감추고 hover·선택 때 보인다. 자리와 접근성
+                      // 노드는 그대로 두어 행 폭이 흔들리지 않는다. 상태
+                      // 표시는 늘 오른쪽 끝에 둔다.
+                      AnimatedOpacity(
+                        opacity: showActions ? 1 : 0,
+                        duration: const Duration(milliseconds: 120),
+                        alwaysIncludeSemantics: true,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _MiniTileButton(
+                              icon: _expanded
+                                  ? Icons.expand_less
+                                  : Icons.expand_more,
+                              tooltip: '세션 정보',
+                              onTap: () =>
+                                  setState(() => _expanded = !_expanded),
+                            ),
+                            _MiniTileButton(
+                              icon: Icons.close,
+                              tooltip: '세션 닫기',
+                              onTap: widget.onClose,
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (widget.agentLink case final link?)
+                        AgentChatLinkIndicator(
+                          key: Key('session-agent-link-${widget.session.id}'),
+                          link: link,
+                          onTap: widget.onOpenAgentChat,
+                        ),
+                      if (widget.aiChatActivity case final activity?)
+                        AiChatActivityIndicator(
+                          key: Key('session-ai-chat-${widget.session.id}'),
+                          activity: activity,
+                        ),
+                      if (widget.autopilot case final autopilot?)
+                        _AutopilotBadge(
+                          state: autopilot,
+                          aiConfigured: widget.aiConfigured,
+                        ),
+                      if (widget.attention case final attention?)
+                        AgentAttentionIndicator(
+                          state: attention.state,
+                          agentHint: attention.agentHint,
+                        )
+                      else if (widget.busy)
+                        const SessionBusyIndicator(),
+                      const SizedBox(width: 2),
                     ],
-                    const SizedBox(width: 4),
-                    Expanded(
-                      // 이름 영역에만 정보 툴팁을 둔다. 작은 버튼의 툴팁과
-                      // 겹치지 않게 하기 위해서다.
-                      child: SessionInfoTooltip(
-                        session: widget.session,
-                        attention: widget.attention,
-                        child: Text(
-                          widget.session.displayName,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: VibeColors.onSurface,
-                            fontWeight: FontWeight.w700,
-                            fontSize: 13,
-                          ),
-                        ),
-                      ),
-                    ),
-                    if (widget.autopilot case final autopilot?)
-                      _AutopilotBadge(
-                        state: autopilot,
-                        aiConfigured: widget.aiConfigured,
-                      ),
-                    if (widget.attention case final attention?)
-                      AgentAttentionIndicator(
-                        state: attention.state,
-                        agentHint: attention.agentHint,
-                      )
-                    else if (widget.busy)
-                      const SessionBusyIndicator(),
-                    _MiniTileButton(
-                      icon: _expanded ? Icons.expand_less : Icons.expand_more,
-                      tooltip: '세션 정보',
-                      onTap: () => setState(() => _expanded = !_expanded),
-                    ),
-                    _MiniTileButton(
-                      icon: Icons.close,
-                      tooltip: '세션 닫기',
-                      onTap: widget.onClose,
-                    ),
-                  ],
+                  ),
                 ),
                 if (_expanded)
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(18, 2, 4, 4),
+                    padding: const EdgeInsets.fromLTRB(15, 0, 4, 4),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -1614,35 +1828,6 @@ class _SessionTileState extends State<_SessionTile> {
                             ],
                           ),
                         ],
-                        if (widget.session.agentWorkspace
-                            case final workspace?) ...[
-                          const SizedBox(height: 4),
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(
-                                Icons.account_tree_outlined,
-                                size: 12,
-                                color: VibeColors.onSurfaceDim,
-                              ),
-                              const SizedBox(width: 4),
-                              Flexible(
-                                child: Text(
-                                  workspace.isolatedWorktree
-                                      ? '${workspace.cli.label} · ${workspace.branchName}'
-                                      : '${workspace.cli.label} · 공유 작업 폴더',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    color: VibeColors.onSurfaceDim,
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
                         if (widget.attention case final attention?) ...[
                           const SizedBox(height: 5),
                           Text(
@@ -1656,7 +1841,7 @@ class _SessionTileState extends State<_SessionTile> {
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            attention.message,
+                            maskTerminalSecrets(attention.message),
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
@@ -1735,10 +1920,10 @@ class _MiniTileButton extends StatelessWidget {
       message: tooltip,
       child: InkResponse(
         onTap: onTap,
-        radius: 20,
+        radius: 14,
         child: Padding(
-          padding: const EdgeInsets.all(6),
-          child: Icon(icon, size: 18, color: VibeColors.onSurfaceDim),
+          padding: const EdgeInsets.all(4),
+          child: Icon(icon, size: 15, color: VibeColors.onSurfaceDim),
         ),
       ),
     );
@@ -1780,6 +1965,15 @@ class _AutopilotBadge extends StatelessWidget {
 }
 
 /// 세로 탭 목록의 한 줄: 탭 그룹 머리 행 또는 세션 행.
+/// 레일 안에서 탭 그룹 전체를 끌 때의 드래그 데이터. 터미널 칸
+/// ([PaneSessionDrag]만 받는다)에는 놓을 수 없다.
+class _TabGroupDrag {
+  const _TabGroupDrag(this.tabGroupId, this.workspaceGroupId);
+
+  final String tabGroupId;
+  final String workspaceGroupId;
+}
+
 sealed class _RailEntry {
   const _RailEntry();
 }
@@ -1787,13 +1981,13 @@ sealed class _RailEntry {
 class _HeaderEntry extends _RailEntry {
   const _HeaderEntry(this.block);
 
-  final SessionTabGroupBlock<SessionInfo> block;
+  final SessionTabGroupBlock<RailItem> block;
 }
 
 class _SessionEntry extends _RailEntry {
-  const _SessionEntry(this.session, this.group);
+  const _SessionEntry(this.item, this.group);
 
-  final SessionInfo session;
+  final RailItem item;
 
   /// 세션이 속한(펼쳐진) 탭 그룹. 그룹 없는 세션이면 null.
   final SessionTabGroup? group;
@@ -1843,6 +2037,9 @@ class _DropHover {
 /// 놓으면 그룹에서 빠진다. 탭 그룹 머리 행의 위쪽은 그룹 앞(그룹 밖),
 /// 아래쪽은 그룹 맨 앞, 접힌 그룹은 그룹 끝으로 들어간다.
 ///
+/// 탭 그룹 머리 행을 끌면 그룹 전체가 멤버 순서 그대로 옮겨진다. 그룹은 다른
+/// 그룹 안에 들어가지 않으므로 그룹 행 위에서는 그 그룹 앞·뒤에만 놓인다.
+///
 /// 클릭/탭은 세션 선택으로 남긴다. 플랫폼과 무관하게 마우스는 slop 이상
 /// 움직이면 바로 끌리고, 터치는 스크롤과 겹치지 않도록 길게 눌러 끈다. 터치에서
 /// 길게 누른 뒤 움직이지 않고 떼면 컨텍스트 메뉴를 연다.
@@ -1854,12 +2051,14 @@ class _SessionList extends StatefulWidget {
     required this.tileBuilder,
     required this.headerBuilder,
     required this.onDrop,
+    required this.onDropGroup,
+    required this.onShowGroupMenu,
   });
 
   final String groupId;
 
   /// 작업공간 세션을 탭 그룹 단위로 묶은 목록([buildSessionTabBlocks]).
-  final List<SessionTabBlock<SessionInfo>> blocks;
+  final List<SessionTabBlock<RailItem>> blocks;
 
   /// 활성 세션. 접힌 탭 그룹에서도 이 세션 행은 머리 행 아래에 그린다
   /// ([SessionTabGroupBlock.visibleMembers]).
@@ -1874,7 +2073,7 @@ class _SessionList extends StatefulWidget {
 
   final Widget Function(
     BuildContext context,
-    SessionTabGroupBlock<SessionInfo> block,
+    SessionTabGroupBlock<RailItem> block,
     bool highlighted,
   )
   headerBuilder;
@@ -1882,18 +2081,28 @@ class _SessionList extends StatefulWidget {
   /// 세션을 [SessionDropTarget] 위치·소속으로 옮긴다.
   final void Function(String sessionId, SessionDropTarget target) onDrop;
 
+  /// 탭 그룹 전체를 [SessionDropTarget] 위치로 옮긴다(소속은 그대로).
+  final void Function(String tabGroupId, SessionDropTarget target) onDropGroup;
+
+  /// 터치로 그룹 머리 행을 길게 누른 뒤 움직이지 않고 떼면 연다.
+  final void Function(SessionTabGroup group, Offset globalPosition)
+  onShowGroupMenu;
+
   @override
   State<_SessionList> createState() => _SessionListState();
 }
 
 class _SessionListState extends State<_SessionList>
     with SingleTickerProviderStateMixin {
-  static const _gap = 8.0;
+  static const _gap = 2.0;
   static const _autoScrollEdge = 48.0;
   static const _autoScrollStep = 6.0;
 
   final _scroll = ScrollController();
   final _tileKeys = <String, GlobalKey<_SessionTileState>>{};
+
+  /// 세션이 아닌 행의 위치를 찾아 길게 누르기 메뉴를 그 가운데에 연다.
+  final _extraRowKeys = <String, GlobalKey>{};
   late final Ticker _ticker;
 
   /// 화면에 그리는 행(접힌 그룹의 멤버 제외).
@@ -1925,6 +2134,7 @@ class _SessionListState extends State<_SessionList>
     _rebuildEntries();
     final sessionIds = _placements.map((p) => p.id).toSet();
     _tileKeys.removeWhere((id, _) => !sessionIds.contains(id));
+    _extraRowKeys.removeWhere((id, _) => !sessionIds.contains(id));
   }
 
   @override
@@ -1958,13 +2168,41 @@ class _SessionListState extends State<_SessionList>
     _placements = placements;
   }
 
-  bool _accepts(PaneSessionDrag drag) =>
-      drag.groupId == widget.groupId &&
-      _placements.any((p) => p.id == drag.sessionId);
+  bool _accepts(Object? data) => switch (data) {
+    PaneSessionDrag(:final sessionId, :final groupId) =>
+      groupId == widget.groupId && _placements.any((p) => p.id == sessionId),
+    RailItemDrag(:final itemId, :final groupId) =>
+      groupId == widget.groupId && _placements.any((p) => p.id == itemId),
+    _TabGroupDrag(:final tabGroupId, :final workspaceGroupId) =>
+      workspaceGroupId == widget.groupId &&
+          _placements.any((p) => p.tabGroupId == tabGroupId),
+    _ => false,
+  };
+
+  /// [data]를 [target]에 놓았을 때의 배치.
+  List<SessionPlacement> _placed(Object data, SessionDropTarget target) =>
+      switch (data) {
+        PaneSessionDrag(:final sessionId) => placeSession(
+          _placements,
+          sessionId,
+          target,
+        ),
+        RailItemDrag(:final itemId) => placeSession(
+          _placements,
+          itemId,
+          target,
+        ),
+        _TabGroupDrag(:final tabGroupId) => placeTabGroup(
+          _placements,
+          tabGroupId,
+          target,
+        ),
+        _ => _placements,
+      };
 
   /// 놓아도 순서·소속이 그대로인 위치(자기 자리)인지.
-  bool _isNoOp(String sessionId, SessionDropTarget target) {
-    final next = placeSession(_placements, sessionId, target);
+  bool _isNoOp(Object data, SessionDropTarget target) {
+    final next = _placed(data, target);
     if (next.length != _placements.length) return false;
     for (var i = 0; i < next.length; i++) {
       if (next[i] != _placements[i]) return false;
@@ -1977,21 +2215,23 @@ class _SessionListState extends State<_SessionList>
     setState(() => _hover = hover);
   }
 
-  /// 드래그 중인 [sessionId]가 [hover]를 가리킬 때 기억할 드롭 위치.
+  /// 드래그 중인 [data]가 [hover]를 가리킬 때 기억할 드롭 위치.
   /// 제자리면 표시 없이 위치만 남긴다.
-  void _hoverFor(String sessionId, _DropHover hover) =>
-      _setHover(_isNoOp(sessionId, hover.target) ? hover.silent : hover);
+  void _hoverFor(Object data, _DropHover hover) =>
+      _setHover(_isNoOp(data, hover.target) ? hover.silent : hover);
 
-  /// 포인터가 [index] 행 높이의 [fraction] 지점(0=위, 1=아래)에 있을 때의
-  /// 드롭 위치.
-  _DropHover _hoverAt(int index, double fraction) {
+  /// [data]를 끄는 포인터가 [index] 행 높이의 [fraction] 지점(0=위, 1=아래)에
+  /// 있을 때의 드롭 위치.
+  _DropHover _hoverAt(int index, double fraction, Object data) {
+    // 탭 그룹은 다른 그룹에 들어가지 않아 그룹 행 위에서 그룹 앞·뒤에만 놓인다.
+    if (data is _TabGroupDrag) return _groupHoverAt(index, fraction);
     switch (_entries[index]) {
-      case _SessionEntry(:final session, :final group):
+      case _SessionEntry(:final item, :final group):
         final after = fraction >= 0.5;
         return _DropHover(
           index,
           SessionDropTarget(
-            anchorId: session.id,
+            anchorId: item.id,
             after: after,
             tabGroupId: group?.id,
           ),
@@ -2027,11 +2267,61 @@ class _SessionListState extends State<_SessionList>
     }
   }
 
-  void _drop(PaneSessionDrag drag, _DropHover fallback) {
+  /// 탭 그룹을 끌 때의 드롭 위치. 그룹 없는 세션 행은 그 행 앞/뒤, 탭 그룹의
+  /// 행(머리·멤버)은 그 그룹이 보이는 행 전체의 위쪽 절반이면 그룹 앞, 아래쪽
+  /// 절반이면 그룹 뒤다. 다른 그룹 안으로는 들어가지 않는다.
+  _DropHover _groupHoverAt(int index, double fraction) {
+    final entry = _entries[index];
+    final group = switch (entry) {
+      _SessionEntry(:final group) => group,
+      _HeaderEntry(:final block) => block.group,
+    };
+    if (entry case _SessionEntry(:final item) when group == null) {
+      final after = fraction >= 0.5;
+      return _DropHover(
+        index,
+        SessionDropTarget(anchorId: item.id, after: after),
+        lineAfter: after,
+      );
+    }
+    bool isMember(_RailEntry entry) =>
+        entry is _SessionEntry && entry.group?.id == group!.id;
+    var first = index;
+    while (_entries[first] is! _HeaderEntry) {
+      first--;
+    }
+    var last = index;
+    while (last + 1 < _entries.length && isMember(_entries[last + 1])) {
+      last++;
+    }
+    final members = (_entries[first] as _HeaderEntry).block.members;
+    final position = (index - first + fraction) / (last - first + 1);
+    if (position < 0.5) {
+      return _DropHover(
+        first,
+        SessionDropTarget(anchorId: members.first.id),
+        lineAfter: false,
+      );
+    }
+    return _DropHover(
+      last,
+      SessionDropTarget(anchorId: members.last.id, after: true),
+      lineAfter: true,
+    );
+  }
+
+  void _drop(Object data, _DropHover fallback) {
     final hover = _hover ?? fallback;
     _setHover(null);
-    if (_isNoOp(drag.sessionId, hover.target)) return;
-    widget.onDrop(drag.sessionId, hover.target);
+    if (_isNoOp(data, hover.target)) return;
+    switch (data) {
+      case PaneSessionDrag(:final sessionId):
+        widget.onDrop(sessionId, hover.target);
+      case RailItemDrag(:final itemId):
+        widget.onDrop(itemId, hover.target);
+      case _TabGroupDrag(:final tabGroupId):
+        widget.onDropGroup(tabGroupId, hover.target);
+    }
   }
 
   // ── 가장자리 자동 스크롤 ───────────────────────────────────────────────
@@ -2082,7 +2372,14 @@ class _SessionListState extends State<_SessionList>
 
   // ── 위젯 ───────────────────────────────────────────────────────────────
 
-  Widget _feedback(SessionInfo session) {
+  Key _rowKey(_RailEntry entry) => switch (entry) {
+    _SessionEntry(:final item) => ValueKey(
+      item.session == null ? 'rail-row-${item.id}' : 'session-row-${item.id}',
+    ),
+    _HeaderEntry(:final block) => ValueKey('tab-group-row-${block.group.id}'),
+  };
+
+  Widget _feedback(String label) {
     return Material(
       elevation: 8,
       color: VibeColors.surfaceHigh,
@@ -2095,7 +2392,7 @@ class _SessionListState extends State<_SessionList>
           border: Border.all(color: VibeColors.accent),
         ),
         child: Text(
-          session.displayName,
+          label,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: const TextStyle(
@@ -2108,15 +2405,19 @@ class _SessionListState extends State<_SessionList>
     );
   }
 
-  Widget _draggableRow(SessionInfo session, Widget tile, GlobalKey tileKey) {
-    final data = PaneSessionDrag(session.id, widget.groupId);
-    final feedback = _feedback(session);
-    final whenDragging = Opacity(opacity: .35, child: tile);
-    return DeviceAwareDraggable<PaneSessionDrag>(
+  /// 행 하나를 끌 수 있게 한다. 터치로 길게 누른 뒤 움직이지 않고 떼면
+  /// [showMenu]를 부른다.
+  Widget _draggable<T extends Object>({
+    required T data,
+    required String label,
+    required Widget child,
+    required VoidCallback showMenu,
+  }) {
+    return DeviceAwareDraggable<T>(
       data: data,
       dragAnchorStrategy: pointerDragAnchorStrategy,
-      feedback: feedback,
-      childWhenDragging: whenDragging,
+      feedback: _feedback(label),
+      childWhenDragging: Opacity(opacity: .35, child: child),
       onDragStartAt: (position, delayed) {
         _dragOrigin = position;
         _longPressDrag = delayed;
@@ -2133,15 +2434,14 @@ class _SessionListState extends State<_SessionList>
       onDragCompleted: _finishDrag,
       onDraggableCanceled: (_, _) => _finishDrag(),
       onDragEnd: (details) {
-        final showMenu = _longPressDrag && !_dragMoved;
+        final showMenuOnRelease = _longPressDrag && !_dragMoved;
         _finishDrag();
         // 길게 누른 뒤 거의 움직이지 않고 떼면 메뉴로 취급한다.
         // 제자리 드롭은 자기 행이 받아 no-op이므로 wasAccepted는 보지 않는다.
-        if (showMenu) {
-          (tileKey.currentState as _SessionTileState?)?.showMenuAtCenter();
-        }
+        if (showMenuOnRelease) showMenu();
       },
-      child: tile,
+      // 드래그 시작·종료 때도 타일과 툴팁의 부모를 교체하지 않는다.
+      child: Opacity(opacity: 1, child: child),
     );
   }
 
@@ -2152,38 +2452,45 @@ class _SessionListState extends State<_SessionList>
     // Builder의 context로 이 행(RenderBox)의 위치를 얻는다. ListView builder의
     // context는 sliver 자체라 행 좌표로 쓸 수 없다.
     return Builder(
-      key: switch (entry) {
-        _SessionEntry(:final session) => ValueKey('session-row-${session.id}'),
-        _HeaderEntry(:final block) => ValueKey(
-          'tab-group-row-${block.group.id}',
-        ),
-      },
-      builder: (rowContext) => DragTarget<PaneSessionDrag>(
+      key: _rowKey(entry),
+      builder: (rowContext) => DragTarget<Object>(
         onWillAcceptWithDetails: (details) => _accepts(details.data),
         onMove: (details) {
           final box = rowContext.findRenderObject();
           if (box is! RenderBox) return;
           final local = box.globalToLocal(details.offset);
           _hoverFor(
-            details.data.sessionId,
-            _hoverAt(index, local.dy / box.size.height),
+            details.data,
+            _hoverAt(index, local.dy / box.size.height, details.data),
           );
         },
         onLeave: (_) => _setHover(null),
         onAcceptWithDetails: (details) =>
-            _drop(details.data, _hoverAt(index, 0)),
+            _drop(details.data, _hoverAt(index, 0, details.data)),
         builder: (context, _, _) {
           final hover = _hover?.index == index ? _hover : null;
           final Widget content = switch (entry) {
-            _SessionEntry(:final session, :final group) => _sessionRow(
+            _SessionEntry(:final item, :final group) => _itemRow(
               context,
-              session,
+              item,
               group,
             ),
-            _HeaderEntry(:final block) => widget.headerBuilder(
-              context,
-              block,
-              hover?.joins ?? false,
+            _HeaderEntry(:final block) => _draggable(
+              data: _TabGroupDrag(block.group.id, widget.groupId),
+              label: block.group.name,
+              showMenu: () {
+                final box = rowContext.findRenderObject();
+                if (box is! RenderBox) return;
+                widget.onShowGroupMenu(
+                  block.group,
+                  box.localToGlobal(box.size.center(Offset.zero)),
+                );
+              },
+              child: widget.headerBuilder(
+                context,
+                block,
+                hover?.joins ?? false,
+              ),
             ),
           };
           return Padding(
@@ -2204,29 +2511,45 @@ class _SessionListState extends State<_SessionList>
     );
   }
 
-  Widget _sessionRow(
-    BuildContext context,
-    SessionInfo session,
-    SessionTabGroup? group,
-  ) {
+  Widget _itemRow(BuildContext context, RailItem item, SessionTabGroup? group) {
+    if (item.extra case final extra?) {
+      final rowKey = _extraRowKeys.putIfAbsent(extra.id, GlobalKey.new);
+      return _draggable(
+        data: RailItemDrag(extra.id, widget.groupId),
+        label: extra.label,
+        showMenu: () {
+          final box = rowKey.currentContext?.findRenderObject();
+          if (box is! RenderBox || !box.hasSize) return;
+          extra.onShowMenu?.call(
+            box.localToGlobal(box.size.center(Offset.zero)),
+          );
+        },
+        child: KeyedSubtree(key: rowKey, child: extra.builder(context)),
+      );
+    }
+    final session = item.session!;
     // 목록 갱신 중에도 세션 행의 상태와 context를 유지한다.
     final tileKey = _tileKeys.putIfAbsent(
       session.id,
       () => GlobalKey<_SessionTileState>(),
     );
-    final row = _draggableRow(
-      session,
-      widget.tileBuilder(context, session, tileKey),
-      tileKey,
+    final row = _draggable(
+      data: PaneSessionDrag(session.id, widget.groupId),
+      label: session.displayName,
+      showMenu: () => tileKey.currentState?.showMenuAtCenter(),
+      child: widget.tileBuilder(context, session, tileKey),
     );
-    if (group == null) return row;
-    // 탭 그룹 멤버는 그룹 색 막대로 묶어 보인다.
+    // 그룹 가입·탈퇴 때도 행의 조상 구조를 유지한다. GlobalKey가 붙은
+    // 타일과 열린 툴팁을 layout 중 다른 부모에 다시 연결하면 OverlayPortal의
+    // 렌더 객체를 잘못된 layout 범위에서 수정하게 된다.
     return Container(
       key: ValueKey('tab-group-member-${session.id}'),
-      margin: const EdgeInsets.only(left: 4),
-      padding: const EdgeInsets.only(left: 6),
+      margin: EdgeInsets.only(left: group == null ? 0 : 4),
+      padding: EdgeInsets.only(left: group == null ? 0 : 6),
       decoration: BoxDecoration(
-        border: Border(left: BorderSide(color: group.color.color, width: 3)),
+        border: group == null
+            ? null
+            : Border(left: BorderSide(color: group.color.color, width: 3)),
       ),
       child: row,
     );
@@ -2259,15 +2582,21 @@ class _SessionListState extends State<_SessionList>
       SessionDropTarget.end,
       lineAfter: true,
     );
-    return DragTarget<PaneSessionDrag>(
+    return DragTarget<Object>(
       onWillAcceptWithDetails: (details) => _accepts(details.data),
-      onMove: (details) => _hoverFor(details.data.sessionId, endHover),
+      onMove: (details) => _hoverFor(details.data, endHover),
       onLeave: (_) => _setHover(null),
       onAcceptWithDetails: (details) => _drop(details.data, endHover),
       builder: (context, _, _) => ListView.builder(
         controller: _scroll,
         padding: const EdgeInsets.all(10),
         itemCount: _entries.length,
+        // 헤더 삽입·정렬 변경 시 기존 행을 새 index로 옮긴다. 이 매핑이
+        // 없으면 Sliver가 행을 폐기하고 내부 GlobalKey만 재연결한다.
+        findChildIndexCallback: (key) {
+          final index = _entries.indexWhere((entry) => _rowKey(entry) == key);
+          return index < 0 ? null : index;
+        },
         itemBuilder: _row,
       ),
     );
@@ -2306,14 +2635,15 @@ class _ServerWorkTabsFooter extends StatelessWidget {
 class _ServerWorkTabTile extends StatelessWidget {
   const _ServerWorkTabTile({
     super.key,
-    required this.hostAlias,
+    required this.hostAliases,
     required this.selected,
     required this.busy,
     required this.onTap,
     required this.onClose,
   });
 
-  final String hostAlias;
+  /// 보관함이 모아 보여 주는 연결된 서버들.
+  final List<String> hostAliases;
   final bool selected;
   final bool busy;
   final VoidCallback onTap;
@@ -2335,7 +2665,9 @@ class _ServerWorkTabTile extends StatelessWidget {
         style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
       ),
       subtitle: Text(
-        hostAlias,
+        hostAliases.isEmpty
+            ? '연결된 서버 없음'
+            : '서버 ${hostAliases.length}곳 · ${hostAliases.join(', ')}',
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: const TextStyle(fontSize: 11),

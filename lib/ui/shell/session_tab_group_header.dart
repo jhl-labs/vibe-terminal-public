@@ -8,6 +8,7 @@ import '../../session/session_tab_group.dart';
 import '../../session/session_tab_group_controller.dart';
 import '../../state/providers.dart';
 import 'session_status_indicators.dart';
+import 'session_sort_menu.dart';
 
 /// 탭 그룹 팔레트의 실제 색과 이름.
 extension SessionTabGroupColorStyle on SessionTabGroupColor {
@@ -47,6 +48,7 @@ class SessionTabGroupHeader extends StatelessWidget {
     required this.onShowMenu,
     this.summaryState,
     this.highlighted = false,
+    this.longPressOpensMenu = true,
   });
 
   final SessionTabGroup group;
@@ -59,6 +61,10 @@ class SessionTabGroupHeader extends StatelessWidget {
   final bool highlighted;
   final VoidCallback onToggleCollapsed;
   final void Function(Offset globalPosition) onShowMenu;
+
+  /// false면 길게 누르기를 메뉴로 쓰지 않는다. 머리 행을 드래그로 감싼 쪽이
+  /// 길게 누른 뒤 움직이지 않고 뗄 때 메뉴를 연다.
+  final bool longPressOpensMenu;
 
   @override
   Widget build(BuildContext context) {
@@ -74,72 +80,80 @@ class SessionTabGroupHeader extends StatelessWidget {
         borderRadius: BorderRadius.circular(8),
         onTap: onToggleCollapsed,
         onSecondaryTapDown: (details) => onShowMenu(details.globalPosition),
-        onLongPress: () {
-          final box = context.findRenderObject();
-          if (box is RenderBox) {
-            onShowMenu(box.localToGlobal(box.size.center(Offset.zero)));
-          }
-        },
+        onLongPress: longPressOpensMenu
+            ? () {
+                final box = context.findRenderObject();
+                if (box is RenderBox) {
+                  onShowMenu(box.localToGlobal(box.size.center(Offset.zero)));
+                }
+              }
+            : null,
         child: SizedBox(
-          height: 32,
-          child: Row(
-            children: [
-              Container(width: 4, color: color),
-              const SizedBox(width: 8),
-              Flexible(
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 7,
-                    vertical: 2,
-                  ),
-                  decoration: BoxDecoration(
-                    color: color,
-                    borderRadius: BorderRadius.circular(5),
-                  ),
-                  child: Text(
-                    group.name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: VibeColors.onAccent,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w800,
+          height: 26,
+          // 상태와 펼치기 툴팁의 접근성 앵커를 병합하지 않는다.
+          // 병합하면 Windows에 부모 없는 오버레이 노드가 전달된다.
+          child: Semantics(
+            container: true,
+            explicitChildNodes: true,
+            child: Row(
+              children: [
+                Container(width: 4, color: color),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: color,
+                      borderRadius: BorderRadius.circular(5),
+                    ),
+                    child: Text(
+                      group.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: VibeColors.onAccent,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                      ),
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 6),
-              Text(
-                '$memberCount',
-                key: ValueKey('tab-group-count-${group.id}'),
-                style: const TextStyle(
-                  color: VibeColors.onSurfaceDim,
-                  fontFamily: kMonoFontFamily,
-                  fontFamilyFallback: kMonoFontFallback,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const Spacer(),
-              if (group.collapsed && summaryState != null)
-                KeyedSubtree(
-                  key: ValueKey('tab-group-summary-${group.id}'),
-                  child: AgentAttentionIndicator(
-                    state: summaryState!,
-                    agentHint: group.name,
-                    size: 14,
+                const SizedBox(width: 6),
+                Text(
+                  '$memberCount',
+                  key: ValueKey('tab-group-count-${group.id}'),
+                  style: const TextStyle(
+                    color: VibeColors.onSurfaceDim,
+                    fontFamily: kMonoFontFamily,
+                    fontFamilyFallback: kMonoFontFallback,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
-              Tooltip(
-                message: group.collapsed ? '탭 그룹 펼치기' : '탭 그룹 접기',
-                child: Icon(
-                  group.collapsed ? Icons.chevron_right : Icons.expand_more,
-                  size: 18,
-                  color: VibeColors.onSurfaceDim,
+                const Spacer(),
+                if (group.collapsed && summaryState != null)
+                  KeyedSubtree(
+                    key: ValueKey('tab-group-summary-${group.id}'),
+                    child: AgentAttentionIndicator(
+                      state: summaryState!,
+                      agentHint: group.name,
+                      size: 14,
+                    ),
+                  ),
+                Tooltip(
+                  message: group.collapsed ? '탭 그룹 펼치기' : '탭 그룹 접기',
+                  child: Icon(
+                    group.collapsed ? Icons.chevron_right : Icons.expand_more,
+                    size: 18,
+                    color: VibeColors.onSurfaceDim,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 4),
-            ],
+                const SizedBox(width: 4),
+              ],
+            ),
           ),
         ),
       ),
@@ -147,10 +161,11 @@ class SessionTabGroupHeader extends StatelessWidget {
   }
 }
 
-enum _TabGroupAction { rename, color, ungroup, closeAll }
+enum _TabGroupAction { rename, color, sort, ungroup, closeAll }
 
-/// 탭 그룹 머리 행의 컨텍스트 메뉴: 이름 변경, 색상 변경, 그룹 해제,
-/// 그룹의 세션 모두 닫기.
+/// 탭 그룹 머리 행의 컨텍스트 메뉴: 이름 변경, 색상 변경, 탭 그룹 해제,
+/// 탭 그룹의 세션 모두 닫기. 세션 그룹(작업공간)과 구분되도록 라벨에
+/// "탭 그룹"을 명시한다.
 Future<void> showSessionTabGroupMenu(
   BuildContext context,
   WidgetRef ref,
@@ -172,12 +187,17 @@ Future<void> showSessionTabGroupMenu(
         child: _MenuLabel(icon: Icons.palette_outlined, label: '색상 변경'),
       ),
       PopupMenuItem(
+        key: ValueKey('tab-group-menu-sort'),
+        value: _TabGroupAction.sort,
+        child: _MenuLabel(icon: Icons.sort, label: '탭 그룹 안 정렬…'),
+      ),
+      PopupMenuItem(
         value: _TabGroupAction.ungroup,
-        child: _MenuLabel(icon: Icons.layers_clear_outlined, label: '그룹 해제'),
+        child: _MenuLabel(icon: Icons.layers_clear_outlined, label: '탭 그룹 해제'),
       ),
       PopupMenuItem(
         value: _TabGroupAction.closeAll,
-        child: _MenuLabel(icon: Icons.close, label: '그룹의 세션 모두 닫기'),
+        child: _MenuLabel(icon: Icons.close, label: '탭 그룹의 세션 모두 닫기'),
       ),
     ],
   );
@@ -222,6 +242,20 @@ Future<void> showSessionTabGroupMenu(
         ],
       );
       if (color != null) controller.setColor(group.id, color);
+    case _TabGroupAction.sort:
+      final order = await showSessionSortMenu(
+        context,
+        position,
+        title: '${group.name} 안 정렬',
+      );
+      if (order != null) {
+        sortWorkspaceSessions(
+          ref,
+          group.workspaceGroupId,
+          order,
+          tabGroupId: group.id,
+        );
+      }
     case _TabGroupAction.ungroup:
       controller.ungroup(group.id);
     case _TabGroupAction.closeAll:
@@ -237,11 +271,12 @@ Future<void> _confirmCloseAll(
   final memberIds = ref
       .read(sessionTabGroupProvider.notifier)
       .memberIds(group.id);
-  if (memberIds.isEmpty) return;
+  final count = memberIds.length;
+  if (count == 0) return;
   final confirmed = await showDialog<bool>(
     context: context,
     builder: (dialogContext) => AlertDialog(
-      title: Text('"${group.name}" 세션 ${memberIds.length}개를 닫을까요?'),
+      title: Text('"${group.name}" 세션 $count개를 닫을까요?'),
       content: const Text('작업 이어가기 탭은 탭만 닫고 서버의 작업은 남겨 둡니다.'),
       actions: [
         TextButton(

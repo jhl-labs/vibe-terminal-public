@@ -13,6 +13,7 @@ import '../../agent/agent_schedule.dart';
 import '../../agent/agent_schedule_notifier.dart';
 import '../../agent/agent_scheduler.dart';
 import '../../agent/agent_session_inspector.dart';
+import '../../agent/agent_session_link.dart';
 import '../../agent/agent_session_role.dart';
 import '../../app/theme.dart';
 import 'ai_data_consent.dart';
@@ -27,6 +28,9 @@ import 'agent_inbox_dialog.dart';
 import '../../ai/routines/ai_chat_routine_dialog.dart';
 import 'agent_schedule_dialog.dart';
 import 'ai_message_renderer.dart';
+import 'session_persona_editor.dart';
+import 'terminal_conversation_view.dart';
+import 'conversation_workspace.dart';
 
 /// 다중 세션 오케스트레이션 Agent Chat 패널.
 ///
@@ -47,11 +51,16 @@ class _AgentChatPanelState extends ConsumerState<AgentChatPanel> {
   final _scrollController = ScrollController();
   Timer? _ticker;
   int _lastEventCount = 0;
+  AgentEvent? _lastSeenEvent;
   bool _showJumpToLatest = false;
+  bool _teamChat = false;
 
   @override
   void initState() {
     super.initState();
+    _teamChat =
+        ref.read(conversationWorkspaceProvider).teamChat &&
+        !ref.read(agentChatProvider).isRunning;
     _inputController = TextEditingController(
       text: ref.read(agentChatDraftProvider),
     );
@@ -178,6 +187,16 @@ class _AgentChatPanelState extends ConsumerState<AgentChatPanel> {
       _snack('현재 workspace에 오케스트레이션할 연결된 세션이 없습니다.');
       return;
     }
+    // 세션 목록이나 AI Chat에서 넘겨 준 세션이 있으면 그것을 미리 고른다.
+    final hinted = ref.read(agentScopeHintProvider.notifier).take();
+    if (initialSessionIds == null && hinted != null) {
+      final inGroup = {for (final s in connected) s.id};
+      final usable = [
+        for (final id in hinted)
+          if (inGroup.contains(id)) id,
+      ];
+      if (usable.isNotEmpty) initialSessionIds = usable;
+    }
     final selection = await showDialog<_AgentSessionScopeSelection>(
       context: context,
       builder: (_) => _SessionScopeDialog(
@@ -279,6 +298,17 @@ class _AgentChatPanelState extends ConsumerState<AgentChatPanel> {
   ///
   /// Agent 작업공간은 각자 세션 그룹을 만들어 그 안에 세션을 띄우므로, 세션
   /// 선택 화면에 모든 그룹의 세션을 늘어놓으면 다른 작업공간의 세션까지 섞인다.
+  /// 넘겨받은 세션 범위를 사람이 읽을 이름으로 만든다. 없으면 null.
+  String? _scopeHintNames() {
+    final hint = ref.watch(agentScopeHintProvider);
+    if (hint == null) return null;
+    final names = [
+      for (final session in ref.watch(sessionManagerProvider))
+        if (hint.contains(session.id)) session.displayName,
+    ];
+    return names.isEmpty ? null : names.join(', ');
+  }
+
   List<SessionInfo> _activeGroupSessions() {
     final activeGroupId = ref.read(sessionGroupProvider).activeGroupId;
     return [
@@ -577,8 +607,17 @@ class _AgentChatPanelState extends ConsumerState<AgentChatPanel> {
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
+  void _setTeamMode(bool value) {
+    ref.read(conversationWorkspaceProvider).teamChat = value;
+    setState(() => _teamChat = value);
+  }
+
   void _openSession(String sessionId) {
-    ref.read(activeSessionIdProvider.notifier).set(sessionId);
+    final session = ref
+        .read(sessionManagerProvider)
+        .where((s) => s.id == sessionId)
+        .firstOrNull;
+    if (session != null) focusConversationSession(ref, session);
   }
 
   Future<void> _copyRunHistory() async {
@@ -597,6 +636,12 @@ class _AgentChatPanelState extends ConsumerState<AgentChatPanel> {
   @override
   Widget build(BuildContext context) {
     final loop = ref.watch(agentChatProvider);
+    ref.listen(agentChatProvider.select((loop) => loop.isRunning), (
+      _,
+      running,
+    ) {
+      if (running && _teamChat) _setTeamMode(false);
+    });
     ref.listen<String>(agentChatDraftProvider, (_, next) {
       if (_inputController.text != next) _inputController.text = next;
     });
@@ -608,9 +653,13 @@ class _AgentChatPanelState extends ConsumerState<AgentChatPanel> {
     );
     _ensureTicker(loop.isRunning);
 
-    if (loop.events.length != _lastEventCount) {
+    // 이벤트 수가 상한에 닿으면 개수는 그대로이므로 마지막 이벤트로도 본다.
+    final lastEvent = loop.events.isEmpty ? null : loop.events.last;
+    if (loop.events.length != _lastEventCount ||
+        !identical(lastEvent, _lastSeenEvent)) {
       final shouldFollow = _lastEventCount == 0 || _isNearTimelineEnd;
       _lastEventCount = loop.events.length;
+      _lastSeenEvent = lastEvent;
       if (shouldFollow) _scrollToEndSoon();
     }
 
@@ -646,105 +695,124 @@ class _AgentChatPanelState extends ConsumerState<AgentChatPanel> {
                 : () => _showGoalContract(loop.goalSpec!),
             onOpenSettings: widget.onOpenSettings,
           ),
-          if (loop.resetInProgress)
-            const _AgentNotice(
-              icon: Icons.hourglass_top,
-              text: '대화 초기화 중… 실행 중단과 저장된 기록 삭제를 기다리고 있습니다.',
-            ),
-          if (!settings.isConfigured)
-            _AgentNotice(
-              icon: Icons.key_off_outlined,
-              text: 'AI 설정에서 provider, model, API token을 입력하세요.',
-              actionLabel: widget.onOpenSettings == null ? null : '설정',
-              onAction: widget.onOpenSettings,
-            ),
-          if (loop.status == AgentLoopStatus.paused &&
-              loop.pauseMessage != null)
-            _AgentNotice(
-              icon: switch (loop.pauseReason) {
-                AgentPauseReason.budgetExhausted =>
-                  Icons.hourglass_bottom_outlined,
-                AgentPauseReason.deadlineReached => Icons.timer_off_outlined,
-                AgentPauseReason.recoverableError => Icons.cloud_off_outlined,
-                AgentPauseReason.runtimeBlocked => Icons.build_circle_outlined,
-                AgentPauseReason.sessionInput => Icons.pan_tool_outlined,
-                _ => Icons.pause_circle_outline,
-              },
-              text: loop.pauseMessage!,
-              actionLabel: switch (loop.pauseReason) {
-                AgentPauseReason.budgetExhausted => '계속 +10',
-                AgentPauseReason.deadlineReached => '마감 +30분',
-                _ => '재개',
-              },
-              onAction: switch (loop.pauseReason) {
-                AgentPauseReason.budgetExhausted =>
-                  () => ref.read(agentChatProvider.notifier).extendBudget(),
-                AgentPauseReason.deadlineReached =>
-                  () => ref.read(agentChatProvider.notifier).extendDeadline(),
-                _ => () => ref.read(agentChatProvider.notifier).resume(),
-              },
-            ),
-          if (loop.sessionTasks.isNotEmpty &&
-              RolePipelineStrip.hasRoles(loop.sessionTasks))
-            RolePipelineStrip(tasks: loop.sessionTasks),
-          if (loop.sessionTasks.isNotEmpty)
-            _SessionTaskBoard(
-              tasks: loop.sessionTasks.values.toList(),
-              onTapSession: _openSession,
-              onPostMessage: loop.isRunning ? _postInbox : null,
-              onOpenInbox: (sessionId) => _showInbox(sessionId: sessionId),
-            ),
-          Expanded(
-            child: Stack(
-              children: [
-                Positioned.fill(
-                  child: loop.events.isEmpty
-                      ? _AgentEmptyState(onPickExample: _fillDraft)
-                      : ListView.separated(
-                          controller: _scrollController,
-                          padding: const EdgeInsets.fromLTRB(12, 10, 12, 54),
-                          itemCount: loop.events.length,
-                          separatorBuilder: (_, _) => const SizedBox(height: 8),
-                          itemBuilder: (context, index) => _EventCard(
-                            key: ObjectKey(loop.events[index]),
-                            event: loop.events[index],
-                            eventIndex: index,
-                            settings: settings,
-                            onTapSession: _openSession,
-                            onApprove: () => ref
-                                .read(agentChatProvider.notifier)
-                                .resolveApproval(true),
-                            onReject: () => ref
-                                .read(agentChatProvider.notifier)
-                                .resolveApproval(false),
-                            pendingApproval: loop.pendingApproval,
-                            tasks: loop.sessionTasks,
-                          ),
-                        ),
-                ),
-                if (_showJumpToLatest && loop.events.isNotEmpty)
-                  Positioned(
-                    right: 14,
-                    bottom: 10,
-                    child: FloatingActionButton.small(
-                      key: const ValueKey('agent-jump-to-latest'),
-                      heroTag: null,
-                      tooltip: '최신 이벤트로 이동',
-                      onPressed: () => unawaited(_jumpToLatest()),
-                      backgroundColor: VibeColors.surfaceHigh,
-                      foregroundColor: VibeColors.accent,
-                      child: const Icon(Icons.arrow_downward, size: 18),
-                    ),
+          if (!loop.isRunning)
+            ChatModeBar(team: true, direct: _teamChat, onChanged: _setTeamMode),
+          if (_teamChat && !loop.isRunning)
+            Expanded(
+              child: TerminalConversationView(
+                key: ValueKey(
+                  ref.watch(
+                    sessionGroupProvider.select((g) => g.activeGroupId),
                   ),
-              ],
+                ),
+              ),
+            )
+          else ...[
+            if (loop.resetInProgress)
+              const _AgentNotice(
+                icon: Icons.hourglass_top,
+                text: '대화 초기화 중… 실행 중단과 저장된 기록 삭제를 기다리고 있습니다.',
+              ),
+            if (!settings.isConfigured)
+              _AgentNotice(
+                icon: Icons.key_off_outlined,
+                text: 'AI 설정에서 provider, model, API token을 입력하세요.',
+                actionLabel: widget.onOpenSettings == null ? null : '설정',
+                onAction: widget.onOpenSettings,
+              ),
+            if (loop.status == AgentLoopStatus.paused &&
+                loop.pauseMessage != null)
+              _AgentNotice(
+                icon: switch (loop.pauseReason) {
+                  AgentPauseReason.budgetExhausted =>
+                    Icons.hourglass_bottom_outlined,
+                  AgentPauseReason.deadlineReached => Icons.timer_off_outlined,
+                  AgentPauseReason.recoverableError => Icons.cloud_off_outlined,
+                  AgentPauseReason.runtimeBlocked =>
+                    Icons.build_circle_outlined,
+                  AgentPauseReason.sessionInput => Icons.pan_tool_outlined,
+                  _ => Icons.pause_circle_outline,
+                },
+                text: loop.pauseMessage!,
+                actionLabel: switch (loop.pauseReason) {
+                  AgentPauseReason.budgetExhausted => '계속 +10',
+                  AgentPauseReason.deadlineReached => '마감 +30분',
+                  _ => '재개',
+                },
+                onAction: switch (loop.pauseReason) {
+                  AgentPauseReason.budgetExhausted =>
+                    () => ref.read(agentChatProvider.notifier).extendBudget(),
+                  AgentPauseReason.deadlineReached =>
+                    () => ref.read(agentChatProvider.notifier).extendDeadline(),
+                  _ => () => ref.read(agentChatProvider.notifier).resume(),
+                },
+              ),
+            if (loop.sessionTasks.isNotEmpty &&
+                RolePipelineStrip.hasRoles(loop.sessionTasks))
+              RolePipelineStrip(tasks: loop.sessionTasks),
+            if (loop.sessionTasks.isNotEmpty)
+              _SessionTaskBoard(
+                tasks: loop.sessionTasks.values.toList(),
+                onTapSession: _openSession,
+                onPostMessage: loop.isRunning ? _postInbox : null,
+                onOpenInbox: (sessionId) => _showInbox(sessionId: sessionId),
+              ),
+            Expanded(
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: loop.events.isEmpty
+                        ? _AgentEmptyState(
+                            onPickExample: _fillDraft,
+                            scopeHint: _scopeHintNames(),
+                          )
+                        : ListView.separated(
+                            controller: _scrollController,
+                            padding: const EdgeInsets.fromLTRB(12, 10, 12, 54),
+                            itemCount: loop.events.length,
+                            separatorBuilder: (_, _) =>
+                                const SizedBox(height: 8),
+                            itemBuilder: (context, index) => _EventCard(
+                              key: ObjectKey(loop.events[index]),
+                              event: loop.events[index],
+                              eventIndex: index,
+                              settings: settings,
+                              onTapSession: _openSession,
+                              onApprove: () => ref
+                                  .read(agentChatProvider.notifier)
+                                  .resolveApproval(true),
+                              onReject: () => ref
+                                  .read(agentChatProvider.notifier)
+                                  .resolveApproval(false),
+                              pendingApproval: loop.pendingApproval,
+                              tasks: loop.sessionTasks,
+                            ),
+                          ),
+                  ),
+                  if (_showJumpToLatest && loop.events.isNotEmpty)
+                    Positioned(
+                      right: 14,
+                      bottom: 10,
+                      child: FloatingActionButton.small(
+                        key: const ValueKey('agent-jump-to-latest'),
+                        heroTag: null,
+                        tooltip: '최신 이벤트로 이동',
+                        onPressed: () => unawaited(_jumpToLatest()),
+                        backgroundColor: VibeColors.surfaceHigh,
+                        foregroundColor: VibeColors.accent,
+                        child: const Icon(Icons.arrow_downward, size: 18),
+                      ),
+                    ),
+                ],
+              ),
             ),
-          ),
-          _AgentInputBar(
-            controller: _inputController,
-            focusNode: _inputFocusNode,
-            loop: loop,
-            onSubmit: () => _onSubmit(loop),
-          ),
+            _AgentInputBar(
+              controller: _inputController,
+              focusNode: _inputFocusNode,
+              loop: loop,
+              onSubmit: () => _onSubmit(loop),
+            ),
+          ],
         ],
       ),
     );
@@ -793,7 +861,12 @@ class _AgentHeader extends StatelessWidget {
   final VoidCallback? onOpenSettings;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) =>
+        _buildHeader(context, constraints.maxWidth < 420),
+  );
+
+  Widget _buildHeader(BuildContext context, bool narrow) {
     final running = loop.isRunning;
     final paused = loop.status == AgentLoopStatus.paused;
     final budgetPaused =
@@ -875,25 +948,57 @@ class _AgentHeader extends StatelessWidget {
                   icon: const Icon(Icons.history, size: 18),
                   onPressed: onHistory,
                 ),
-              if (onCopyHistory != null)
-                _HeaderIconButton(
-                  tooltip: '전체 실행 기록 복사',
-                  icon: const Icon(Icons.content_copy_outlined, size: 17),
-                  onPressed: onCopyHistory,
-                ),
-              if (onReset != null)
-                _HeaderIconButton(
-                  key: const ValueKey('agent-reset'),
-                  tooltip: '대화 초기화',
-                  icon: const Icon(Icons.restart_alt, size: 18),
-                  onPressed: onReset,
-                ),
-              if (onOpenSettings != null)
-                _HeaderIconButton(
-                  tooltip: 'AI 설정',
-                  icon: const Icon(Icons.tune, size: 18),
-                  onPressed: onOpenSettings,
-                ),
+              // 좁은 패널에서는 덜 쓰는 동작을 메뉴 하나로 모아 제목과 버튼이
+              // 넘치지 않게 한다.
+              if (narrow &&
+                  (onCopyHistory != null ||
+                      onReset != null ||
+                      onOpenSettings != null))
+                PopupMenuButton<VoidCallback>(
+                  key: const ValueKey('agent-header-more'),
+                  tooltip: '더보기',
+                  padding: EdgeInsets.zero,
+                  icon: const Icon(Icons.more_vert, size: 18),
+                  onSelected: (action) => action(),
+                  itemBuilder: (_) => [
+                    if (onCopyHistory != null)
+                      PopupMenuItem(
+                        value: onCopyHistory,
+                        child: const Text('전체 실행 기록 복사'),
+                      ),
+                    if (onReset != null)
+                      PopupMenuItem(
+                        value: onReset,
+                        child: const Text('대화 초기화'),
+                      ),
+                    if (onOpenSettings != null)
+                      PopupMenuItem(
+                        value: onOpenSettings,
+                        child: const Text('AI 설정'),
+                      ),
+                  ],
+                )
+              else ...[
+                if (onCopyHistory != null)
+                  _HeaderIconButton(
+                    tooltip: '전체 실행 기록 복사',
+                    icon: const Icon(Icons.content_copy_outlined, size: 17),
+                    onPressed: onCopyHistory,
+                  ),
+                if (onReset != null)
+                  _HeaderIconButton(
+                    key: const ValueKey('agent-reset'),
+                    tooltip: '대화 초기화',
+                    icon: const Icon(Icons.restart_alt, size: 18),
+                    onPressed: onReset,
+                  ),
+                if (onOpenSettings != null)
+                  _HeaderIconButton(
+                    tooltip: 'AI 설정',
+                    icon: const Icon(Icons.tune, size: 18),
+                    onPressed: onOpenSettings,
+                  ),
+              ],
             ],
           ),
           if (loop.goal != null) ...[
@@ -1897,7 +2002,9 @@ class _EventCard extends StatelessWidget {
       ),
       child: AiMessageRenderer(
         markdown: markdown,
-        isAssistant: true,
+        // 보고서의 코드 블록은 실행 대상이 아니다. 눌러도 아무 일도 하지 않는
+        // 'OK' 버튼을 보이지 않게 한다.
+        isAssistant: false,
         isError: false,
         onSubmitTerminalInput: (_) {},
         fontFamily: settings.chatFontFamily,
@@ -2289,6 +2396,8 @@ class _AgentInputBar extends StatelessWidget {
                   minLines: 1,
                   maxLines: 4,
                   textInputAction: TextInputAction.send,
+                  // 보낸 뒤에도 포커스를 유지해 이어서 입력할 수 있게 한다.
+                  onEditingComplete: () {},
                   onSubmitted: canSubmit ? (_) => onSubmit() : null,
                   style: const TextStyle(
                     color: VibeColors.onSurface,
@@ -3115,7 +3224,7 @@ class _AgentSessionTile extends StatelessWidget {
                       children: [
                         Expanded(
                           child: Text(
-                            session.displayName,
+                            session.chatName,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -3339,9 +3448,12 @@ class _AgentNotice extends StatelessWidget {
 }
 
 class _AgentEmptyState extends StatelessWidget {
-  const _AgentEmptyState({required this.onPickExample});
+  const _AgentEmptyState({required this.onPickExample, this.scopeHint});
 
   final ValueChanged<String> onPickExample;
+
+  /// 다른 화면에서 넘겨받은, 다음 목표가 맡을 세션 이름들.
+  final String? scopeHint;
 
   /// (칩 라벨, 입력창에 채울 전체 목표)
   static const _examples = [
@@ -3386,6 +3498,29 @@ class _AgentEmptyState extends StatelessWidget {
                 ),
                 textAlign: TextAlign.center,
               ),
+              if (scopeHint case final hint?) ...[
+                const SizedBox(height: 12),
+                Container(
+                  key: const ValueKey('agent-scope-hint'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: VibeColors.accent.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    '맡길 세션: $hint\n목표를 입력하면 이 세션이 미리 선택됩니다.',
+                    style: const TextStyle(
+                      color: VibeColors.onSurface,
+                      fontSize: 12,
+                      height: 1.4,
+                    ),
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              ],
               const SizedBox(height: 14),
               Wrap(
                 alignment: WrapAlignment.center,

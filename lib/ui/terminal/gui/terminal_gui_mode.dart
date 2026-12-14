@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../app/theme.dart';
 import '../../../state/providers.dart';
+import '../../../terminal/gui/terminal_auto_reply.dart';
 
 class TerminalGuiModes extends Notifier<Set<String>> {
   @override
@@ -16,15 +17,38 @@ class TerminalGuiModes extends Notifier<Set<String>> {
     return const {};
   }
 
-  void toggle(String sessionId) {
-    state = state.contains(sessionId)
-        ? (Set<String>.of(state)..remove(sessionId))
-        : {...state, sessionId};
+  void toggle(String sessionId) =>
+      setEnabled(sessionId, !state.contains(sessionId));
+
+  void setEnabled(String sessionId, bool enabled) {
+    if (state.contains(sessionId) == enabled) return;
+    state = enabled
+        ? {...state, sessionId}
+        : (Set<String>.of(state)..remove(sessionId));
   }
 }
 
 final terminalGuiModesProvider =
     NotifierProvider<TerminalGuiModes, Set<String>>(TerminalGuiModes.new);
+
+final aiChatTerminalDocumentsProvider =
+    NotifierProvider<TerminalGuiModes, Set<String>>(TerminalGuiModes.new);
+
+final terminalDocumentReplyHistoryProvider = Provider.autoDispose
+    .family<TerminalAutoReplyHistory, String>(
+      (ref, authorizationId) => TerminalAutoReplyHistory(),
+    );
+
+void openTerminalDocument(WidgetRef ref, String sessionId) {
+  if (ref.read(buildFeaturesProvider).aiChat) {
+    ref
+        .read(aiChatTerminalDocumentsProvider.notifier)
+        .setEnabled(sessionId, true);
+    ref.read(rightPanelProvider.notifier).open(RightPanelTool.aiChat);
+  } else {
+    ref.read(terminalGuiModesProvider.notifier).toggle(sessionId);
+  }
+}
 
 class TerminalGuiModeButton extends ConsumerWidget {
   const TerminalGuiModeButton({
@@ -42,7 +66,12 @@ class TerminalGuiModeButton extends ConsumerWidget {
     final enabled = ref.watch(
       terminalGuiModesProvider.select((ids) => ids.contains(sessionId)),
     );
-    final label = enabled ? '터미널 모드로 돌아가기' : 'GUI 문서 모드';
+    final inAiChat = ref.watch(buildFeaturesProvider).aiChat;
+    final label = inAiChat
+        ? 'AI Chat에서 터미널 문서 열기'
+        : enabled
+        ? '터미널 모드로 돌아가기'
+        : 'GUI 문서 모드';
     return IconButton(
       key: ValueKey('terminal-gui-toggle-$sessionId'),
       tooltip: label,
@@ -51,7 +80,7 @@ class TerminalGuiModeButton extends ConsumerWidget {
       icon: Icon(enabled ? Icons.terminal : Icons.article_outlined),
       onPressed: () {
         onActivate?.call();
-        ref.read(terminalGuiModesProvider.notifier).toggle(sessionId);
+        openTerminalDocument(ref, sessionId);
       },
     );
   }

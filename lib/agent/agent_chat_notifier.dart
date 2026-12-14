@@ -218,7 +218,7 @@ class AgentChatNotifier extends Notifier<AgentLoopState> {
 
   AgentOrchestrator _buildOrchestrator(AiSettings settings) {
     final generation = _runGeneration;
-    final registry = SessionManagerPort(ref);
+    final registry = SessionManagerPort(ref, useChatNames: true);
     final service = ref.read(aiChatServiceProvider);
     final linesPerSession = settings.maxContextLines.clamp(20, 120).toInt();
 

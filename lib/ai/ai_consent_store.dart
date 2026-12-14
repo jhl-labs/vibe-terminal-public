@@ -14,7 +14,7 @@ class AiConsentStore {
   AiConsentStore({this.directory});
 
   final Future<Directory> Function()? directory;
-  static const disclosureVersion = 2;
+  static const disclosureVersion = 4;
   final Set<String> _sessionApprovals = {};
   static String destinationKey(AiSettings settings) =>
       '${settings.provider.name}\n${settings.baseUrl.trim()}';

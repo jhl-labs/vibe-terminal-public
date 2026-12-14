@@ -200,6 +200,13 @@ class SyncCoordinator extends Notifier<SyncStatus> {
     if (_autoReady) unawaited(syncNow());
   }
 
+  /// Refresh locally open editors after records are imported or pulled.
+  void notifyLocalRestore() {
+    if (!ref.mounted) return;
+    _refreshSyncedData();
+    state = state.copyWith(pulledRevision: state.pulledRevision + 1);
+  }
+
   /// 앱으로 돌아오면 그사이 다른 기기의 변경을 받는다.
   void onResumed() {
     if (_started && _canAutoRun && _running == null) unawaited(syncNow());
@@ -269,8 +276,7 @@ class SyncCoordinator extends Notifier<SyncStatus> {
         onApplied: (_) {
           if (!ref.mounted) return;
           if (initial) _confirmedTarget = target;
-          _refreshSyncedData();
-          state = state.copyWith(pulledRevision: state.pulledRevision + 1);
+          notifyLocalRestore();
         },
       );
       if (!ref.mounted) return;

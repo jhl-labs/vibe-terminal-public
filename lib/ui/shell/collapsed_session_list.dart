@@ -138,6 +138,9 @@ class _CollapsedSessionItem extends ConsumerWidget {
         (activity) => activity[session.id] ?? false,
       ),
     );
+    final aiChatActivity = ref.watch(
+      aiChatActivityProvider.select((activity) => activity[session.id]),
+    );
     final statusColor = sessionStatusColor(session.status);
     final brand = AgentBrand.forHint(attention?.agentHint);
     final name = session.displayName.trim();
@@ -170,7 +173,17 @@ class _CollapsedSessionItem extends ConsumerWidget {
               shape: BoxShape.circle,
             ),
           ),
-          topRight: attention != null
+          // 입력이 필요한 Agent 상태가 가장 급하고, 그다음이 AI Chat 답변이다.
+          topRight:
+              aiChatActivity != null &&
+                  attention?.state != SessionAttentionState.blocked
+              ? AiChatActivityIndicator(
+                  key: ValueKey('collapsed-ai-chat-${session.id}'),
+                  activity: aiChatActivity,
+                  size: 10,
+                  padding: 0,
+                )
+              : attention != null
               ? AgentAttentionIndicator(
                   key: ValueKey('collapsed-attention-${session.id}'),
                   state: attention.state,

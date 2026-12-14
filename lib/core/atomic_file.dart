@@ -31,13 +31,36 @@ Future<void> writeFileAtomically(File target, String contents) async {
 
 /// [writeFileAtomically]의 동기 버전. 작은 로컬 설정 파일을 UI 스레드에서
 /// 바로 저장할 때 쓴다(예: `~/.claude` 편집기).
-void writeFileAtomicallySync(File target, String contents) {
+///
+/// [preserve]가 참이면 [target]이 심볼릭 링크일 때 링크가 가리키는 파일을
+/// 바꾸고, 기존 파일의 권한(예: 0600, 실행 비트)을 새 파일에 그대로 준다.
+void writeFileAtomicallySync(
+  File target,
+  String contents, {
+  bool preserve = false,
+}) {
+  int? mode;
+  if (preserve && !Platform.isWindows) {
+    try {
+      if (FileSystemEntity.isLinkSync(target.path)) {
+        target = File(target.resolveSymbolicLinksSync());
+      }
+      if (target.existsSync()) mode = target.statSync().mode & 0xFFF;
+    } catch (_) {
+      // 끊어진 링크 등은 평소대로 쓴다.
+    }
+  }
   target.parent.createSync(recursive: true);
   final temporary = File(
     '${target.path}.$pid.${DateTime.now().microsecondsSinceEpoch}.tmp',
   );
   try {
     temporary.writeAsStringSync(contents, flush: true);
+    if (mode != null) {
+      try {
+        Process.runSync('chmod', [mode.toRadixString(8), temporary.path]);
+      } catch (_) {}
+    }
     temporary.renameSync(target.path);
   } finally {
     if (temporary.existsSync()) {

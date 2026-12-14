@@ -52,6 +52,8 @@ import '../terminal/terminal_engine.dart';
 import '../terminal/terminal_session_handle.dart';
 import 'local_session_state_tracker.dart';
 import 'remote_session_cleanup_store.dart';
+import 'session_recovery.dart';
+import 'session_times.dart';
 import 'session.dart';
 import '../settings/app_settings.dart';
 import '../settings/terminal_preferences.dart';
@@ -60,6 +62,7 @@ import 'connection_guards.dart';
 import 'session_attention.dart';
 import 'session_diagnostics.dart';
 import 'session_group.dart';
+import 'session_persona.dart';
 import 'session_restore_store.dart';
 import 'session_tab_group_controller.dart';
 import 'session_tab_layout.dart';
@@ -215,6 +218,10 @@ class SessionManager extends Notifier<List<SessionInfo>> {
   /// 세션의 id를 새 세션이 다시 받을 수 있으므로, 세션별로 저장해 둔 부가 설정을
   /// 되살릴 때 "정말 복원된 세션인지" 확인하는 데 쓴다.
   final Set<String> _restoredSessionIds = {};
+
+  /// 데몬에 다시 붙을 로컬 세션의 복원 항목. 첫 연결에서 데몬이 셸을 새로
+  /// 만들었으면(재부팅 등) 이 항목으로 지난 작업을 되살린다.
+  final Map<String, RestoredSessionEntry> _localRecoveryCandidates = {};
 
   bool wasRestoredSession(String id) => _restoredSessionIds.contains(id);
   Future<void>? _agentWorktreeInitialization;
@@ -390,6 +397,7 @@ class SessionManager extends Notifier<List<SessionInfo>> {
     String id,
     Host host, {
     String? title,
+    SessionPersona? persona,
     String? authorizationId,
     RestoredSessionContext? restoredContext,
     String groupId = defaultSessionGroupId,
@@ -417,6 +425,7 @@ class SessionManager extends Notifier<List<SessionInfo>> {
       terminalPreferences: preferences,
       terminalDefaults: defaults,
       title: _cleanTitle(title),
+      persona: persona,
       restoredContext: restoredContext,
       groupId: groupId,
       tabGroupId: tabGroupId,
@@ -2377,6 +2386,7 @@ class SessionManager extends Notifier<List<SessionInfo>> {
     if (snapshot.sessions.isEmpty) return;
 
     final restored = <SessionInfo>[];
+    final restoredTimes = <(String, DateTime?, DateTime?)>[];
     final usedIds = <String>{};
     for (final entry in snapshot.sessions) {
       final host = await ref.read(hostRepositoryProvider).getById(entry.hostId);
@@ -2384,6 +2394,7 @@ class SessionManager extends Notifier<List<SessionInfo>> {
       var id = entry.id;
       if (usedIds.contains(id)) id = _genId();
       usedIds.add(id);
+      restoredTimes.add((id, entry.openedAt, entry.lastUsedAt));
       _reserveCounterFor(id);
       final restoredHost = host.isLocalShell
           ? _hostForRestoredLocalSession(host, entry)
@@ -2410,6 +2421,7 @@ class SessionManager extends Notifier<List<SessionInfo>> {
         id,
         sessionHost,
         title: entry.title,
+        persona: entry.persona,
         authorizationId: entry.authorizationId,
         terminalPreferences: entry.terminalPreferences,
         terminalDefaults: entry.terminalDefaults,
@@ -2431,11 +2443,30 @@ class SessionManager extends Notifier<List<SessionInfo>> {
         session.engine,
         restoredEntry: entry,
       );
-      restored.add(session);
+      if (sessionHost.isLocalShell && entry.localSessionId != null) {
+        _localRecoveryCandidates[id] = entry;
+      }
+      // 원격 탭은 사용자가 "연결 재개"를 고를 때까지 기다린다
+      // ([resumeRestoredSession]). 복원 직후 모든 탭을 동시에 연결하면 tmux
+      // 재접속과 화면 복원이 겹쳐 기기가 버벅인다.
+      restored.add(
+        session.host.isLocalShell
+            ? session
+            : session.copyWith(
+                status: SessionStatus.disconnected,
+                resumePending: true,
+              ),
+      );
     }
     if (restored.isEmpty || state.isNotEmpty) return;
 
     _restoredSessionIds.addAll(restored.map((s) => s.id));
+    // 목록에 넣기 전에 저장된 시각을 넣어야 지금 연 것으로 덮이지 않는다.
+    final restoredIds = restored.map((s) => s.id).toSet();
+    ref.read(sessionTimesProvider.notifier).restore([
+      for (final times in restoredTimes)
+        if (restoredIds.contains(times.$1)) times,
+    ]);
     state = restored;
     final activeId = snapshot.activeId;
     ref
@@ -2459,7 +2490,7 @@ class SessionManager extends Notifier<List<SessionInfo>> {
           ),
         );
       } else {
-        unawaited(_reconnect(session.id));
+        if (!session.resumePending) unawaited(_reconnect(session.id));
       }
     }
   }
@@ -2469,6 +2500,45 @@ class SessionManager extends Notifier<List<SessionInfo>> {
   /// 호스트 정보를 수정했을 수 있으므로, 세션 생성 시점에 캡처한 스냅샷이
   /// 아니라 DB에서 최신 호스트를 다시 읽어 연결한다. 호스트가 삭제됐으면
   /// 기존 세션의 호스트로 폴백한다. 생성한 새 sessionId를 반환한다.
+  /// 복원 뒤 연결 대기 중인 원격 탭 하나를 사용자가 고른 시점에 연결한다.
+  void resumeRestoredSession(String id) {
+    final session = _sessionById(id);
+    if (session == null || !session.resumePending) return;
+    _setResumePending(id, false);
+    unawaited(_reconnect(id));
+  }
+
+  /// 연결 대기 중인 원격 탭을 모두 연결한다. 한 번에 몇 개씩만 진행해
+  /// 복원 직후의 동시 접속 부하를 피한다. 호스트별 동시 제한은 별도로 둔다.
+  Future<void> resumeAllRestoredSessions() async {
+    final pending = [
+      for (final s in state)
+        if (s.resumePending) s.id,
+    ];
+    for (final id in pending) {
+      _setResumePending(id, false);
+    }
+    final gate = ConnectGate(3);
+    await Future.wait([
+      for (final id in pending)
+        () async {
+          await gate.acquire();
+          try {
+            await _reconnect(id);
+          } finally {
+            gate.release();
+          }
+        }(),
+    ]);
+  }
+
+  void _setResumePending(String id, bool pending) {
+    state = [
+      for (final s in state)
+        if (s.id == id) s.copyWith(resumePending: pending) else s,
+    ];
+  }
+
   Future<String> retrySession(
     String id, {
     required Future<bool> Function(String, String, String, HostKeyVerdict)
@@ -2650,9 +2720,14 @@ class SessionManager extends Notifier<List<SessionInfo>> {
         }
         _markStatus(id, SessionStatus.connected);
         _persistOpenSessions();
-        if (runStartupScript &&
-            !(value is DaemonTerminalHandle && value.resumed)) {
+        final resumed = value is DaemonTerminalHandle && value.resumed;
+        if (runStartupScript && !resumed) {
           _runStartupScript(host, engine);
+        }
+        // 복원한 탭의 셸이 사라져 새로 열렸다(재부팅 등): 지난 작업을 잇는다.
+        final recovery = _localRecoveryCandidates.remove(id);
+        if (recovery != null && !resumed) {
+          unawaited(_recoverLostLocalSession(id, host, engine, recovery));
         }
       case Err(:final failure):
         _markError(id, failure);
@@ -2968,7 +3043,7 @@ class SessionManager extends Notifier<List<SessionInfo>> {
         return;
       }
 
-        result = await _connectForReconnect(id, session, route);
+      result = await _connectForReconnect(id, session, route);
     } finally {
       gate.release();
     }
@@ -3203,6 +3278,14 @@ class SessionManager extends Notifier<List<SessionInfo>> {
           session,
     ];
     if (persist) _persistOpenSessions();
+  }
+
+  void setPersona(String id, SessionPersona? persona) {
+    state = [
+      for (final session in state)
+        if (session.id == id) session.copyWith(persona: persona) else session,
+    ];
+    _persistOpenSessions();
   }
 
   void renameSession(String id, String title) {
@@ -3714,6 +3797,10 @@ class SessionManager extends Notifier<List<SessionInfo>> {
     // 시작 직후 lifecycle 이벤트가 복원보다 먼저 오면 빈 목록으로 기존
     // 스냅샷을 덮어쓸 수 있다. 복원 전에는 빈 상태를 저장하지 않는다.
     if (!_restoreCompleted && state.isEmpty) return Future<void>.value();
+    ref
+        .read(sessionTimesProvider.notifier)
+        .sync(state.map((session) => session.id));
+    final times = ref.read(sessionTimesProvider);
     final snapshot = SessionRestoreSnapshot(
       activeId: ref.read(activeSessionIdProvider),
       groups: ref.read(sessionGroupProvider).groups,
@@ -3729,6 +3816,7 @@ class SessionManager extends Notifier<List<SessionInfo>> {
               id: session.id,
               hostId: session.host.id,
               title: session.title,
+              persona: session.persona,
               terminalPreferences: session.terminalPreferences,
               terminalDefaults: session.terminalDefaults,
               groupId: session.groupId,
@@ -3752,6 +3840,8 @@ class SessionManager extends Notifier<List<SessionInfo>> {
               ),
               pathPromptDismissed: _pathPromptDismissedForRestore(session),
               pathPromptCompleted: _pathPromptCompletedForRestore(session),
+              openedAt: times[session.id]?.openedAt,
+              lastUsedAt: times[session.id]?.lastUsedAt,
             ),
       ],
     );
@@ -3914,6 +4004,101 @@ class SessionManager extends Notifier<List<SessionInfo>> {
       localShellType: shellType,
       workingDirectory: workingDirectory,
     );
+  }
+
+  /// 재부팅 등으로 데몬의 셸이 사라져 새 셸로 연 로컬 세션을 잇는다.
+  ///
+  /// 지난 화면을 흐리게 다시 보여 주고 구분선을 그은 뒤, 세션 로그로 만든
+  /// 규칙 기반 계획([SessionRecoveryPlan])대로 작업 폴더로 이동하고 개발
+  /// 환경(conda·venv·nvm 등)을 다시 켠다. 요약은 터미널 위 카드로 보여 준다.
+  Future<void> _recoverLostLocalSession(
+    String id,
+    Host host,
+    TerminalEngine engine,
+    RestoredSessionEntry entry,
+  ) async {
+    final previousScreen = entry.terminalText?.trimRight();
+    final notice = StringBuffer();
+    final terminal = engine.terminal;
+    if (terminal.buffer.cursorX != 0) notice.write('\r\n');
+    if (previousScreen != null && previousScreen.isNotEmpty) {
+      final normalized = previousScreen
+          .replaceAll('\r\n', '\n')
+          .replaceAll('\r', '\n')
+          .replaceAll('\n', '\r\n');
+      notice.write('\x1b[2m$normalized\x1b[0m\r\n');
+    }
+    notice.write('\x1b[2m── 이전 셸이 종료되어(재부팅 등) 새 셸에서 이어 갑니다 ──\x1b[0m\r\n');
+    terminal.write(notice.toString());
+
+    var log = '';
+    final logId = entry.sessionLogId?.trim();
+    if (logId != null && logId.isNotEmpty) {
+      try {
+        log = await ref
+            .read(sessionLogRepositoryProvider)
+            .readPlainTextTailById(logId, maxLines: 3000);
+      } catch (_) {
+        // 로그를 못 읽어도 저장된 작업 폴더로는 잇는다.
+      }
+    }
+    if (!ref.mounted || _sessionById(id) == null) return;
+    final directory = _validRestoredWorkingDirectory(
+      host.localShellType,
+      entry.currentWorkingDirectory,
+    );
+    final plan = SessionRecoveryPlan.fromLog(log, workingDirectory: directory);
+    final command = plan.autoCommand(
+      SessionRecoveryPlan.shellFor(host, windows: Platform.isWindows),
+    );
+    if (command != null) {
+      // 셸이 프롬프트를 띄운 뒤에 친다. 시작 스크립트가 느린 셸(conda init
+      // 등)에서 미리 친 입력이 버려지거나 섞이지 않게 한다.
+      await _waitForQuietPrompt(engine);
+      if (!ref.mounted || _sessionById(id)?.status != SessionStatus.connected) {
+        return;
+      }
+      terminal.textInput('$command\r');
+    }
+    if (plan.isEmpty && command == null) return;
+    ref
+        .read(sessionRecoveriesProvider.notifier)
+        .put(
+          id,
+          SessionRecovery(
+            plan: plan,
+            ranCommand: command,
+            logId: logId == null || logId.isEmpty ? null : logId,
+          ),
+        );
+    // 폴더는 이미 옮겼으므로 AI Chat의 폴더 복원 제안은 다시 하지 않는다.
+    if (command != null) {
+      _updateRestoredContext(
+        id,
+        (context) => context.copyWith(pathPromptCompleted: true),
+      );
+    }
+  }
+
+  /// 출력이 잠시 멈출 때까지(최대 6초) 기다린다. 새 셸이 프롬프트를 그렸다는
+  /// 근사치다.
+  static Future<void> _waitForQuietPrompt(TerminalEngine engine) async {
+    final terminal = engine.terminal;
+    var changed = DateTime.now();
+    void touch() => changed = DateTime.now();
+    terminal.addListener(touch);
+    try {
+      final deadline = DateTime.now().add(const Duration(seconds: 6));
+      while (DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        if (DateTime.now().difference(changed) >=
+            const Duration(milliseconds: 600)) {
+          return;
+        }
+      }
+    } finally {
+      terminal.removeListener(touch);
+    }
   }
 
   String? _validRestoredWorkingDirectory(

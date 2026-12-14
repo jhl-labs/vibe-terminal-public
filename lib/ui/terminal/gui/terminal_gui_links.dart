@@ -127,6 +127,7 @@ Widget terminalGuiSelectionToolbar(
   List<ContextMenuButtonItem> items, {
   required String selectedText,
   required VoidCallback hideToolbar,
+  ValueChanged<String>? onQuote,
 }) {
   final uri = terminalGuiWebUri(selectedText);
   return AdaptiveTextSelectionToolbar.buttonItems(
@@ -140,6 +141,14 @@ Widget terminalGuiSelectionToolbar(
           ContextMenuButtonType.paste,
         }.contains(item.type),
       ),
+      if (onQuote != null && selectedText.trim().isNotEmpty)
+        ContextMenuButtonItem(
+          label: '대화에 인용',
+          onPressed: () {
+            hideToolbar();
+            onQuote(selectedText);
+          },
+        ),
       if (uri != null)
         ContextMenuButtonItem(
           label: '브라우저에서 열기',

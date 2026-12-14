@@ -210,6 +210,19 @@ class SessionPaneLayout {
     );
   }
 
+  /// 세션이 없는 빈 칸을 걷어 낸 배치. 칸이 모두 비었으면 하나만 남긴다.
+  /// 빈 칸은 분할 직후 세션을 넣기 전에만 쓸모가 있으므로, 저장된 배치를
+  /// 다시 불러올 때 지난번에 닫힌 세션 자리가 빈 분할로 남지 않게 한다.
+  SessionPaneLayout withoutEmptyPanes() {
+    var layout = this;
+    for (final leaf in panes) {
+      if (leaf.sessionId == null && layout.count > 1) {
+        layout = layout.remove(leaf.id);
+      }
+    }
+    return layout;
+  }
+
   SessionPaneLayout swap(String from, String to) {
     final a = pane(from), b = pane(to);
     if (a == null || b == null || from == to) return this;

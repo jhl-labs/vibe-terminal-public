@@ -26,6 +26,7 @@ class TerminalReplySuggestionController extends ChangeNotifier {
     this.terminal,
     this.interaction, {
     required this.draft,
+    this.conversationContext,
   }) {
     terminal.addListener(checkCurrent);
     interaction.addListener(checkCurrent);
@@ -33,6 +34,7 @@ class TerminalReplySuggestionController extends ChangeNotifier {
   final Terminal terminal;
   final TerminalInteractionController interaction;
   final String Function() draft;
+  final String Function()? conversationContext;
   AiSettings? _settings;
   AiChatService? _service;
   bool _enabled = false;
@@ -122,7 +124,10 @@ class TerminalReplySuggestionController extends ChangeNotifier {
       final result = await token.run(
         () => TerminalReplySuggestionService(service).generate(
           settings: settings,
-          context: snapshot.context,
+          context: [
+            if (conversationContext case final history?) history(),
+            snapshot.context,
+          ].join('\n'),
           draft: snapshot.draft,
           prompt: snapshot.prompt,
           cancelToken: token,

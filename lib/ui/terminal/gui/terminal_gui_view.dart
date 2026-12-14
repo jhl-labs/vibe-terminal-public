@@ -1,8 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show ScrollDirection, SelectedContent;
 import 'package:flutter/services.dart';
-import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:xterm/xterm.dart';
 
@@ -13,7 +11,6 @@ import '../../../ai/terminal_reply_suggestions.dart';
 import '../../../settings/app_settings.dart';
 import '../../../state/providers.dart';
 import '../../../session/session.dart';
-import '../../../terminal/gui/terminal_gui_controller.dart';
 import '../../../terminal/gui/terminal_gui_document.dart';
 import '../../../terminal/gui/terminal_interaction_controller.dart';
 import '../../../terminal/gui/terminal_interaction.dart';
@@ -22,6 +19,7 @@ import '../../../terminal/gui/terminal_reply_suggestion_controller.dart';
 import '../../shell/ai_data_consent.dart';
 import 'terminal_interaction_card.dart';
 import 'terminal_gui_mode.dart';
+import 'terminal_gui_document_view.dart';
 import '../terminal_native_text_input.dart';
 import 'terminal_gui_links.dart';
 import 'terminal_reply_suggestion_panel.dart';
@@ -52,7 +50,6 @@ class TerminalGuiSurface extends ConsumerStatefulWidget {
 
 class _TerminalGuiSurfaceState extends ConsumerState<TerminalGuiSurface> {
   var _visited = false;
-  final _autoReplyHistory = TerminalAutoReplyHistory();
 
   /// 퍼피 ReCap에 보낼 사용자 입력. 새 키 기록기를 두지 않고 세션 로그의
   /// `[input]` 줄을 재사용해 비밀번호 프롬프트 가림 처리를 그대로 따른다.
@@ -77,6 +74,14 @@ class _TerminalGuiSurfaceState extends ConsumerState<TerminalGuiSurface> {
       terminalGuiModesProvider.select((ids) => ids.contains(widget.session.id)),
     );
     _visited |= enabled;
+    final history = ref.watch(
+      terminalDocumentReplyHistoryProvider(widget.session.authorizationId),
+    );
+    final panel = ref.watch(rightPanelProvider);
+    final chatOwnsSuggestions =
+        panel.open &&
+        panel.tool == RightPanelTool.aiChat &&
+        ref.watch(activeSessionIdProvider) == widget.session.id;
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -88,12 +93,13 @@ class _TerminalGuiSurfaceState extends ConsumerState<TerminalGuiSurface> {
               terminal: widget.session.engine.terminal,
               connected: widget.session.status == SessionStatus.connected,
               active: !enabled,
+              automaticReplies: !chatOwnsSuggestions,
               agentTitle: () => widget.session.engine.title ?? '',
               aiSettings: ref.watch(appSettingsProvider.select((s) => s.ai)),
               aiService: ref.watch(aiChatServiceProvider),
               aiConsentStore: ref.watch(aiConsentStoreProvider),
               inputActivity: widget.terminalInputActivity,
-              autoReplyHistory: _autoReplyHistory,
+              autoReplyHistory: history,
               recapInputs: _recapInputs,
               onOpened: widget.onReplyOverlayOpened,
               onClosed: widget.onReplyOverlayClosed,
@@ -109,7 +115,7 @@ class _TerminalGuiSurfaceState extends ConsumerState<TerminalGuiSurface> {
               child: TickerMode(
                 enabled: enabled,
                 child: TerminalGuiView(
-                  autoReplyHistory: _autoReplyHistory,
+                  autoReplyHistory: history,
                   active: enabled,
                   terminal: widget.session.engine.terminal,
                   connected: widget.session.status == SessionStatus.connected,
@@ -143,6 +149,12 @@ class TerminalGuiView extends StatefulWidget {
     this.aiService,
     this.aiConsentStore,
     this.autoReplyHistory,
+    this.canControl,
+    this.initialDraft,
+    this.onDraft,
+    this.documentProjection,
+    this.onQuote,
+    this.compact = false,
   });
 
   final Terminal terminal;
@@ -155,6 +167,12 @@ class TerminalGuiView extends StatefulWidget {
   final AiChatService? aiService;
   final AiConsentStore? aiConsentStore;
   final TerminalAutoReplyHistory? autoReplyHistory;
+  final bool Function()? canControl;
+  final TextEditingValue? initialDraft;
+  final ValueChanged<TextEditingValue>? onDraft;
+  final ValueChanged<String>? onQuote;
+  final TerminalGuiDocument Function(TerminalGuiDocument)? documentProjection;
+  final bool compact;
 
   @override
   State<TerminalGuiView> createState() => _TerminalGuiViewState();
@@ -162,41 +180,30 @@ class TerminalGuiView extends StatefulWidget {
 
 class _TerminalGuiViewState extends State<TerminalGuiView>
     with WidgetsBindingObserver {
-  late TerminalGuiController _document;
+  final _reader = GlobalKey<TerminalGuiDocumentViewState>();
   late TerminalInteractionController _interaction;
   late TerminalReplySuggestionController _suggestions;
   late AiDataConsent _aiConsent;
   late TerminalAutoReply _automatic;
   late AiConsentStore _consentStore;
-  late List<TerminalGuiBlock> _blocks;
-  TerminalGuiDocument? _projected;
-  final _scroll = ScrollController();
   final _input = TextEditingController();
   final _replyInput = TextEditingController();
   String? _replyIdentity;
   final _inputFocus = FocusNode();
-  var _follow = true;
-  var _manualPause = false;
-  var _hasSelection = false;
-  String _selectedText = "";
-  Offset? _linkPosition;
   var _visible = true;
   var _appActive = true;
-  var _resumeScheduled = false;
-  var _selectionEpoch = 0;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _input.value = widget.initialDraft ?? TextEditingValue.empty;
     _attach();
-    _input.addListener(_draftChanged);
+    _input.addListener(_commandDraftChanged);
     _replyInput.addListener(_draftChanged);
     _consentStore = widget.aiConsentStore ?? AiConsentStore();
     _aiConsent = AiDataConsent(store: _consentStore);
     _inputFocus.onKeyEvent = _handleInputKey;
-    _scroll.addListener(_scrolled);
-    _scrollToLatest();
   }
 
   void _attach() {
@@ -205,15 +212,12 @@ class _TerminalGuiViewState extends State<TerminalGuiView>
     _interaction = TerminalInteractionController(
       widget.terminal,
       title: () => widget.agentTitle?.call() ?? '',
+      canSend: () => _canControl,
     )..addListener(_interactionChanged);
     _replyIdentity = _interaction.prompt?.identity;
     _interaction.setEnabled(
       _visible && _appActive && widget.active && widget.connected,
     );
-    _document = TerminalGuiController(widget.terminal)..addListener(_changed);
-    _projected = _document.document;
-    _blocks = terminalGuiBlocks(_document.document);
-    _document.setEnabled(_visible);
     _suggestions = TerminalReplySuggestionController(
       widget.terminal,
       _interaction,
@@ -226,6 +230,7 @@ class _TerminalGuiViewState extends State<TerminalGuiView>
       history: widget.autoReplyHistory,
       title: () => widget.agentTitle?.call() ?? '',
       canSuggest: () =>
+          _canControl &&
           !_suggestions.hasContent &&
           _input.text.isEmpty &&
           _replyInput.text.isEmpty &&
@@ -236,13 +241,14 @@ class _TerminalGuiViewState extends State<TerminalGuiView>
             !await _consentStore.isApproved(
               AiConsentStore.destinationKey(settings),
             ) ||
-            !current()) {
+            !current() ||
+            !_canControl) {
           return;
         }
         await _suggestions.request(
           (settings) =>
               _consentStore.isApproved(AiConsentStore.destinationKey(settings)),
-          isCurrent: current,
+          isCurrent: () => current() && _canControl,
         );
       },
     );
@@ -251,6 +257,11 @@ class _TerminalGuiViewState extends State<TerminalGuiView>
 
   void _suggestionsChanged() {
     if (mounted) setState(() {});
+  }
+
+  void _commandDraftChanged() {
+    widget.onDraft?.call(_input.value.copyWith(composing: TextRange.empty));
+    _draftChanged();
   }
 
   void _draftChanged() {
@@ -286,16 +297,13 @@ class _TerminalGuiViewState extends State<TerminalGuiView>
     }
     await _suggestions.request(
       (settings) => _aiConsent.request(context, settings),
+      isCurrent: () => _canControl,
     );
   }
 
   Future<void> _applySuggestion(TerminalReplySuggestion suggestion) async {
     bool canSend() =>
-        mounted &&
-        widget.active &&
-        widget.connected &&
-        _visible &&
-        _appActive &&
+        _canControl &&
         !_composing &&
         !(_replyInput.value.composing.isValid &&
             !_replyInput.value.composing.isCollapsed);
@@ -321,7 +329,6 @@ class _TerminalGuiViewState extends State<TerminalGuiView>
     if (oldWidget.terminal != widget.terminal) {
       _automatic.dispose();
       _suggestions.dispose();
-      _document.dispose();
       _interaction.dispose();
       _attach();
     }
@@ -346,11 +353,9 @@ class _TerminalGuiViewState extends State<TerminalGuiView>
     // Hidden session tabs retain their reader/draft without projecting every frame.
     _visible = TickerMode.valuesOf(context).enabled;
     _configureSuggestions();
-    _document.setEnabled(_visible);
     _interaction.setEnabled(
       _visible && _appActive && widget.active && widget.connected,
     );
-    _resumeAtLatest();
   }
 
   @override
@@ -359,11 +364,6 @@ class _TerminalGuiViewState extends State<TerminalGuiView>
     _configureSuggestions();
     if (state == AppLifecycleState.resumed && widget.active && _visible) {
       _interaction.setEnabled(widget.connected);
-      if (_document.paused) {
-        _resumeAtLatest();
-      } else {
-        _document.refresh();
-      }
       _interaction.refresh();
     } else if (state != AppLifecycleState.resumed) {
       _interaction.setEnabled(false);
@@ -379,98 +379,15 @@ class _TerminalGuiViewState extends State<TerminalGuiView>
     if (mounted) setState(() {});
   }
 
-  void _changed() {
-    if (!mounted) return;
-    setState(() {
-      if (_projected != _document.document) {
-        _projected = _document.document;
-        _blocks = terminalGuiBlocks(_document.document);
-      }
-    });
-    if (_follow && !_document.paused) _scrollToLatest();
-  }
+  void _latest() => _reader.currentState?.showLatest();
 
-  void _scrollToLatest() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _follow && _scroll.hasClients && !_document.paused) {
-        _scroll.jumpTo(0);
-      }
-    });
-  }
-
-  void _scrolled() {
-    if (_scroll.position.userScrollDirection != ScrollDirection.idle &&
-        _scroll.position.pixels > 48) {
-      _follow = false;
-      _document.pause();
-    } else {
-      _resumeAtLatest();
-    }
-  }
-
-  void _selectionChanged(SelectedContent? selection) {
-    _selectedText = selection?.plainText ?? "";
-    _hasSelection = _selectedText.isNotEmpty;
-    if (_hasSelection) {
-      _follow = false;
-      _document.pause();
-    } else {
-      _resumeAtLatest();
-    }
-  }
-
-  bool get _canResumeAtLatest =>
+  bool get _canControl =>
+      mounted &&
       widget.active &&
+      widget.connected &&
       _visible &&
-      !_manualPause &&
-      !_hasSelection &&
-      _document.paused &&
-      _scroll.hasClients &&
-      _scroll.position.pixels <= 12;
-
-  void _resumeAtLatest() {
-    if (_resumeScheduled || !_canResumeAtLatest) return;
-    _resumeScheduled = true;
-    // Selection and scroll callbacks can run while descendants are laying out.
-    // Reconcile the document after that frame, keeping selected text stable.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _resumeScheduled = false;
-      if (mounted && _canResumeAtLatest) _latest();
-    });
-    WidgetsBinding.instance.ensureVisualUpdate();
-  }
-
-  void _latest() {
-    setState(() {
-      _follow = true;
-      _manualPause = false;
-      _hasSelection = false;
-      _selectedText = '';
-      _selectionEpoch++;
-    });
-    _document.resume();
-    _scrollToLatest();
-  }
-
-  Future<void> _copy(String text) async {
-    await Clipboard.setData(ClipboardData(text: text));
-    if (!mounted) return;
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      const SnackBar(content: Text('복사했습니다.'), duration: Duration(seconds: 1)),
-    );
-  }
-
-  Future<void> _linkMenu(Uri uri, Offset? position) async {
-    final paused = _document.paused;
-    final follow = _follow;
-    _follow = false;
-    _document.pause();
-    await showTerminalGuiLinkMenu(context, uri, position: position);
-    if (mounted && !paused && !_manualPause && !_hasSelection) {
-      _follow = follow;
-      _document.resume();
-    }
-  }
+      _appActive &&
+      (widget.canControl?.call() ?? true);
 
   bool get _composing =>
       _input.value.composing.isValid && !_input.value.composing.isCollapsed;
@@ -512,10 +429,7 @@ class _TerminalGuiViewState extends State<TerminalGuiView>
   void _send({bool commitComposition = false}) {
     _interaction.refresh();
     final value = _input.value;
-    if (!widget.active ||
-        !_visible ||
-        !_appActive ||
-        !widget.connected ||
+    if (!_canControl ||
         _interaction.prompt != null ||
         value.text.trim().isEmpty ||
         (_composing && !commitComposition)) {
@@ -532,11 +446,9 @@ class _TerminalGuiViewState extends State<TerminalGuiView>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _document.dispose();
     _automatic.dispose();
     _suggestions.dispose();
     _interaction.dispose();
-    _scroll.dispose();
     _input.dispose();
     _replyInput.dispose();
     _inputFocus.dispose();
@@ -545,116 +457,26 @@ class _TerminalGuiViewState extends State<TerminalGuiView>
 
   @override
   Widget build(BuildContext context) {
+    final canControl = _canControl;
+    final canType = canControl && _interaction.prompt == null;
     return Material(
       key: const ValueKey('terminal-gui-view'),
       color: VibeColors.surface,
       child: LayoutBuilder(
         builder: (context, constraints) => Column(
           children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-              child: Wrap(
-                crossAxisAlignment: WrapCrossAlignment.center,
-                spacing: 8,
-                children: [
-                  const Text(
-                    'GUI',
-                    style: TextStyle(
-                      color: VibeColors.accent,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  Text(
-                    _document.paused ? '갱신 일시정지' : '실시간',
-                    style: const TextStyle(fontSize: 11),
-                  ),
-                  TextButton.icon(
-                    key: const ValueKey('terminal-gui-pause'),
-                    onPressed: _document.paused
-                        ? _latest
-                        : () {
-                            _manualPause = true;
-                            _follow = false;
-                            _document.pause();
-                          },
-                    icon: Icon(
-                      _document.paused
-                          ? Icons.vertical_align_bottom
-                          : Icons.pause,
-                      size: 16,
-                    ),
-                    label: Text(
-                      _document.paused
-                          ? (_document.pending ? '새 출력 · 최신으로' : '최신으로')
-                          : '읽기 일시정지',
-                    ),
-                  ),
-                  IconButton(
-                    key: const ValueKey('terminal-gui-refresh'),
-                    tooltip: '현재 터미널 화면으로 새로고침',
-                    onPressed: _latest,
-                    icon: const Icon(Icons.refresh, size: 18),
-                  ),
-                  IconButton(
-                    key: const ValueKey('terminal-gui-copy-all'),
-                    tooltip: '전체 출력 복사',
-                    onPressed: _document.document.text.isEmpty
-                        ? null
-                        : () => unawaited(_copy(_document.document.text)),
-                    icon: const Icon(Icons.copy_all_outlined, size: 18),
-                  ),
-                ],
-              ),
-            ),
-            if (_document.document.truncated)
-              const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 12),
-                child: Text(
-                  '최근 출력 일부를 표시합니다. 앞선 기록은 터미널 모드에서 확인하세요.',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: VibeColors.onSurfaceDim,
-                  ),
-                ),
-              ),
-            const Divider(height: 1),
             Expanded(
-              child: SelectionArea(
-                key: ValueKey('terminal-gui-selection-$_selectionEpoch'),
-                contextMenuBuilder: (context, state) =>
-                    terminalGuiSelectionToolbar(
-                      context,
-                      state.contextMenuAnchors,
-                      state.contextMenuButtonItems,
-                      selectedText: _selectedText,
-                      hideToolbar: state.hideToolbar,
-                    ),
-                onSelectionChanged: _selectionChanged,
-                child: Scrollbar(
-                  controller: _scroll,
-                  child: ListView.builder(
-                    key: const PageStorageKey('terminal-gui-document-scroll'),
-                    controller: _scroll,
-                    reverse: true,
-                    padding: const EdgeInsets.fromLTRB(20, 18, 20, 28),
-                    itemCount: _blocks.isEmpty ? 1 : _blocks.length,
-                    itemBuilder: (context, index) => _blocks.isEmpty
-                        ? const Padding(
-                            padding: EdgeInsets.all(16),
-                            child: Text('아직 출력이 없습니다.'),
-                          )
-                        : Padding(
-                            padding: const EdgeInsets.only(bottom: 14),
-                            child: _block(
-                              _blocks[_blocks.length - 1 - index],
-                              _blocks.length - 1 - index,
-                            ),
-                          ),
-                  ),
-                ),
+              child: TerminalGuiDocumentView(
+                key: _reader,
+                terminal: widget.terminal,
+                theme: widget.theme,
+                fontSize: widget.fontSize,
+                title: widget.compact ? null : 'GUI',
+                compact: widget.compact,
+                projection: widget.documentProjection,
+                onQuote: widget.onQuote,
               ),
             ),
-            const Divider(height: 1),
             if (_interaction.prompt != null || _suggestions.hasContent)
               ConstrainedBox(
                 constraints: BoxConstraints(
@@ -693,18 +515,12 @@ class _TerminalGuiViewState extends State<TerminalGuiView>
                     child: TerminalNativeTextInput(
                       controller: _input,
                       focusNode: _inputFocus,
-                      enabled:
-                          widget.connected &&
-                          widget.active &&
-                          _visible &&
-                          _appActive &&
-                          _interaction.prompt == null,
+                      enabled: canType,
                       child: TextField(
                         key: const ValueKey('terminal-gui-command'),
                         controller: _input,
                         focusNode: _inputFocus,
-                        enabled:
-                            widget.connected && _interaction.prompt == null,
+                        enabled: canType,
                         minLines: 1,
                         maxLines: 4,
                         keyboardType: TextInputType.text,
@@ -723,11 +539,13 @@ class _TerminalGuiViewState extends State<TerminalGuiView>
                               hideToolbar: state.hideToolbar,
                             ),
                         decoration: InputDecoration(
-                          hintText: widget.connected
-                              ? (_interaction.prompt != null
-                                    ? '위 질문에 답변해 주세요.'
-                                    : 'Enter로 전송 · Shift+Enter로 줄바꿈')
-                              : '연결이 끊겼습니다.',
+                          hintText: !widget.connected
+                              ? '연결이 끊겼습니다.'
+                              : !widget.active
+                              ? '다른 기능이 이 세션을 제어 중입니다.'
+                              : _interaction.prompt != null
+                              ? '위 질문에 답변해 주세요.'
+                              : 'Enter로 전송 · Shift+Enter로 줄바꿈',
                           border: const OutlineInputBorder(),
                           isDense: true,
                         ),
@@ -745,7 +563,9 @@ class _TerminalGuiViewState extends State<TerminalGuiView>
                               TerminalInteractionKind.collapsed
                         ? '자동 응답 제안 · 먼저 선택지를 열어 주세요.'
                         : '자동 응답 제안',
-                    onPressed: _suggestions.busy || _suggestions.canRequest
+                    onPressed:
+                        canControl &&
+                            (_suggestions.busy || _suggestions.canRequest)
                         ? () => unawaited(_requestSuggestions())
                         : null,
                     icon: const Icon(Icons.auto_awesome_outlined),
@@ -753,11 +573,15 @@ class _TerminalGuiViewState extends State<TerminalGuiView>
                   IconButton(
                     key: const ValueKey('terminal-gui-interrupt'),
                     tooltip: '실행 중단 (Ctrl+C 전송)',
-                    onPressed: widget.connected
-                        ? () => widget.terminal.keyInput(
-                            TerminalKey.keyC,
-                            ctrl: true,
-                          )
+                    onPressed: canControl
+                        ? () {
+                            if (_canControl) {
+                              widget.terminal.keyInput(
+                                TerminalKey.keyC,
+                                ctrl: true,
+                              );
+                            }
+                          }
                         : null,
                     icon: const Icon(Icons.stop_circle_outlined),
                   ),
@@ -766,10 +590,7 @@ class _TerminalGuiViewState extends State<TerminalGuiView>
                     builder: (context, value, _) => IconButton(
                       key: const ValueKey('terminal-gui-send'),
                       tooltip: '보내기',
-                      onPressed:
-                          widget.connected &&
-                              _interaction.prompt == null &&
-                              value.text.trim().isNotEmpty
+                      onPressed: canType && value.text.trim().isNotEmpty
                           ? () => _send(commitComposition: true)
                           : null,
                       icon: const Icon(
@@ -784,164 +605,6 @@ class _TerminalGuiViewState extends State<TerminalGuiView>
           ],
         ),
       ),
-    );
-  }
-
-  Widget _block(TerminalGuiBlock block, int index) {
-    final bodyStyle = TextStyle(
-      color: VibeColors.onSurface,
-      fontSize: widget.fontSize,
-      height: 1.5,
-    );
-    if (block.kind == TerminalGuiBlockKind.markdown) {
-      return Listener(
-        onPointerDown: (event) => _linkPosition = event.position,
-        child: MarkdownBody(
-          data: block.text,
-          onTapLink: (_, href, _) {
-            final uri = terminalGuiWebUri(href ?? "");
-            if (uri != null) {
-              unawaited(_linkMenu(uri, _linkPosition));
-            }
-          },
-          selectable: false,
-          // CLI text must never cause an implicit network image request.
-          imageBuilder: (uri, title, alt) => Text(alt ?? title ?? '[이미지]'),
-          styleSheet: MarkdownStyleSheet(
-            p: bodyStyle,
-            listBullet: bodyStyle,
-            h1: bodyStyle.copyWith(
-              fontSize: widget.fontSize + 6,
-              fontWeight: FontWeight.w700,
-            ),
-            h2: bodyStyle.copyWith(
-              fontSize: widget.fontSize + 4,
-              fontWeight: FontWeight.w700,
-            ),
-            h3: bodyStyle.copyWith(
-              fontSize: widget.fontSize + 2,
-              fontWeight: FontWeight.w700,
-            ),
-            code: bodyStyle.copyWith(
-              fontFamily: kMonoFontFamily,
-              backgroundColor: VibeColors.surfaceHigh,
-            ),
-          ),
-        ),
-      );
-    }
-    final rich = TerminalGuiLinkText(
-      onLink: _linkMenu,
-      spans: [
-        for (final run in block.runs)
-          TextSpan(text: run.text, style: _runStyle(run)),
-      ],
-      style: bodyStyle.copyWith(
-        fontFamily: kMonoFontFamily,
-        fontFamilyFallback: kMonoFontFallback,
-      ),
-    );
-    if (block.kind != TerminalGuiBlockKind.code) return rich;
-    return Container(
-      decoration: BoxDecoration(
-        color: VibeColors.surfaceHigh,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: VibeColors.borderSoft),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(left: 12, right: 4),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    block.language.isEmpty ? '코드' : block.language,
-                    style: const TextStyle(
-                      fontSize: 11,
-                      color: VibeColors.onSurfaceDim,
-                    ),
-                  ),
-                ),
-                IconButton(
-                  key: ValueKey('terminal-gui-copy-code-$index'),
-                  tooltip: '코드 복사',
-                  icon: const Icon(Icons.copy_outlined, size: 16),
-                  onPressed: () => unawaited(_copy(block.text)),
-                ),
-              ],
-            ),
-          ),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-              child: rich,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  TextStyle _runStyle(TerminalGuiRun run) {
-    var foreground = _color(run.foreground, VibeColors.onSurface);
-    var background = _color(run.background, Colors.transparent);
-    if (run.flags & CellFlags.inverse != 0) {
-      final previous = foreground;
-      foreground = _color(run.background, VibeColors.surface);
-      background = previous;
-    }
-    return TextStyle(
-      color: run.flags & CellFlags.faint != 0
-          ? foreground.withValues(alpha: 0.65)
-          : foreground,
-      backgroundColor: background,
-      fontWeight: run.flags & CellFlags.bold != 0 ? FontWeight.w700 : null,
-      fontStyle: run.flags & CellFlags.italic != 0 ? FontStyle.italic : null,
-      decoration: TextDecoration.combine([
-        if (run.flags & CellFlags.underline != 0) TextDecoration.underline,
-        if (run.flags & CellAttr.strikethrough != 0) TextDecoration.lineThrough,
-      ]),
-    );
-  }
-
-  Color _color(int value, Color fallback) {
-    final type = value & CellColor.typeMask;
-    final color = value & CellColor.valueMask;
-    if (type == CellColor.normal) return fallback;
-    if (type == CellColor.rgb) return Color(0xFF000000 | color);
-    final palette = [
-      widget.theme.black,
-      widget.theme.red,
-      widget.theme.green,
-      widget.theme.yellow,
-      widget.theme.blue,
-      widget.theme.magenta,
-      widget.theme.cyan,
-      widget.theme.white,
-      widget.theme.brightBlack,
-      widget.theme.brightRed,
-      widget.theme.brightGreen,
-      widget.theme.brightYellow,
-      widget.theme.brightBlue,
-      widget.theme.brightMagenta,
-      widget.theme.brightCyan,
-      widget.theme.brightWhite,
-    ];
-    if (color < 16) return palette[color];
-    if (color >= 232) {
-      final shade = 8 + (color.clamp(232, 255) - 232) * 10;
-      return Color.fromARGB(255, shade, shade, shade);
-    }
-    final cube = (color - 16).clamp(0, 215);
-    const levels = [0, 95, 135, 175, 215, 255];
-    return Color.fromARGB(
-      255,
-      levels[cube ~/ 36],
-      levels[(cube ~/ 6) % 6],
-      levels[cube % 6],
     );
   }
 }

@@ -17,8 +17,8 @@ abstract interface class TerminalNativeImeClient {
 ///
 /// Flutter 엔진의 편집 모델을 거치면 MS 한글 IME로 빠르게 칠 때 조합 순서가
 /// 뒤바뀐다. 터미널 입력에 포커스가 있는 동안만 브리지를 켜서 IME 확정/조합
-/// 문자열을 직접 받는다. 브리지가 없는 빌드(다른 플랫폼, 러너 미포함 빌드)에서는
-/// 아무 것도 하지 않으므로 기존 EditableText 경로가 그대로 쓰인다.
+/// 문자열을 구분한다. 일반 터미널은 확정 문자를 Windows 키 대기열로 받고,
+/// VNC와 이전 러너는 채널에서 직접 받는다.
 class TerminalNativeIme {
   TerminalNativeIme._() {
     _channel.setMethodCallHandler(_handleCall);
@@ -34,6 +34,16 @@ class TerminalNativeIme {
   TerminalNativeImeClient? _active;
   // 포커스를 잃은 직후 브리지가 비활성화되며 확정한 조합을 받을 대상.
   TerminalNativeImeClient? _lastActive;
+  TerminalNativeImeClient? _orderedClient;
+  bool _filtersImeBackspace = false;
+  int _focusGeneration = 0;
+
+  bool usesOrderedText(TerminalNativeImeClient client) =>
+      identical(_orderedClient, client);
+
+  bool filtersImeBackspace(TerminalNativeImeClient client) =>
+      usesOrderedText(client) && _filtersImeBackspace;
+
   bool _unavailable = false;
   bool _traceRequested = false;
 
@@ -43,21 +53,52 @@ class TerminalNativeIme {
   Rect? _lastCaretRect;
 
   /// [client]가 터미널 입력 포커스를 얻었다.
-  void attach(TerminalNativeImeClient client) {
+  void attach(TerminalNativeImeClient client, {bool orderedText = false}) {
     if (!platformSupported || _unavailable) return;
+    final generation = ++_focusGeneration;
+    _orderedClient = null;
     _active = client;
     _lastActive = client;
     if (traceSink != null && !_traceRequested) {
       _traceRequested = true;
       unawaited(_invoke('setTrace', true));
     }
-    unawaited(_setEnabled(true));
+    if (orderedText) {
+      unawaited(_enableOrderedText(client, generation));
+    } else {
+      unawaited(_setEnabled(true));
+    }
+  }
+
+  Future<void> _enableOrderedText(
+    TerminalNativeImeClient client,
+    int generation,
+  ) async {
+    try {
+      final enabled = await _channel.invokeMethod<Object>(
+        'setOrderedTerminalInput',
+      );
+      if (_focusGeneration != generation) return;
+      // 기존 러너는 true만 돌려주며 조합용 삭제 구분은 Dart에 맡긴다.
+      if (enabled == true || enabled == 'nativeBackspace') {
+        _filtersImeBackspace = enabled == 'nativeBackspace';
+        _orderedClient = client;
+        return;
+      }
+    } on MissingPluginException {
+      // 이전 Windows 러너는 확정 문자를 채널로 직접 전달한다.
+    } on PlatformException catch (error) {
+      debugPrint('TerminalNativeIme.setOrderedTerminalInput failed: $error');
+    }
+    if (_focusGeneration == generation) await _setEnabled(true);
   }
 
   /// [client]가 포커스를 잃었다. 다른 터미널이 이미 포커스를 가져갔다면
   /// 브리지를 끄지 않는다.
   void detach(TerminalNativeImeClient client) {
     if (!identical(_active, client)) return;
+    ++_focusGeneration;
+    _orderedClient = null;
     _active = null;
     unawaited(_setEnabled(false));
   }
@@ -126,6 +167,8 @@ class TerminalNativeIme {
 
   @visibleForTesting
   void resetForTest() {
+    ++_focusGeneration;
+    _orderedClient = null;
     _active = null;
     _lastActive = null;
     _unavailable = false;

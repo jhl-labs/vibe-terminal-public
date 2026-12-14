@@ -312,6 +312,14 @@ tmux -L $serverName set-option -g default-terminal "\$vibe_term" >/dev/null 2>&1
 tmux -L $serverName set-option -ga terminal-overrides ',xterm-256color:Tc' >/dev/null 2>&1 || :
 tmux -L $serverName set-option -as terminal-features ',xterm-256color:RGB' >/dev/null 2>&1 || :
 tmux -L $serverName set-environment -g COLORTERM truecolor >/dev/null 2>&1 || :
+# 여러 기기가 같은 작업에 붙으면 tmux(window-size latest)는 마지막으로 입력한
+# client 크기로 창을 맞추고, 다른 기기 화면의 남는 영역을 점으로 채운다.
+# focus-events를 켜면 tmux가 바깥 터미널에 포커스 보고(DECSET 1004)를 요청하고,
+# 앱이 보내는 focus-in으로 지금 보고 있는 기기가 창 크기를 되찾는다.
+tmux -L $serverName set-option -s focus-events on >/dev/null 2>&1 || :
+# 다른 크기의 여러 기기가 동시에 같은 창을 볼 수 있다. 지원되는 tmux에서는
+# 공유 창 밖의 영역을 공백으로 채운다. 이 옵션이 없는 구버전도 접속한다.
+tmux -L $serverName set-option -gw fill-character ' ' >/dev/null 2>&1 || :
 if [ "\$vibe_tmux_state" = CREATED ]; then
   # 방금 만든 첫 셸은 옛 TERM=screen으로 이미 시작됐다. 사용자 작업이 없는
   # 시점이므로 새 TERM/COLORTERM으로 다시 띄운다. 재개(RESUMED)한 세션은

@@ -20,6 +20,7 @@ import '../../session/terminal_zoom.dart';
 import '../../settings/app_settings.dart';
 import '../../settings/shortcut_bindings.dart';
 import '../../state/providers.dart';
+import 'session_recovery_notice.dart';
 import '../../terminal/pending_echo_tracker.dart';
 import '../../terminal/smart_word_selection.dart';
 import '../adaptive/breakpoints.dart';
@@ -68,6 +69,11 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
   // 플랫폼 편집값은 보이지 않는 anchor 한 글자를 유지한다. 아래의
   // [_logicalInputValue]가 이 글자를 제거하므로 터미널로 전송되지는 않는다.
   static const _imeBufferAnchor = '\u200B';
+  // Windows는 clear 전후 편집값을 같은 채널로 비동기 전달한다. 두 anchor를
+  // 교대로 쓰면 도착한 문자가 어느 편집 문서에 속했는지 알 수 있다.
+  static const _alternateWindowsAnchor = '\u2060';
+  String _editorAnchor = _imeBufferAnchor;
+  bool _waitingForOrderedClear = false;
   static const _emptyImeEditingValue = TextEditingValue(
     text: _imeBufferAnchor,
     selection: TextSelection.collapsed(offset: 1),
@@ -77,6 +83,10 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     debugLabel: 'terminal-ime-input',
     skipTraversal: true,
   );
+  late final AppLifecycleListener _appLifecycle;
+
+  /// 원격 프로그램에 마지막으로 알린 포커스 상태. 같은 상태를 두 번 보내지 않는다.
+  bool _reportedFocus = false;
   final _inputController = TextEditingController.fromValue(
     _emptyImeEditingValue,
   );
@@ -141,14 +151,26 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
   String _lastClearedImeText = '';
   DateTime? _lastClearedImeTextAt;
   String _sentTextInputPrefix = '';
+  // 네이티브 확정 문자나 Enter보다 앞선 편집기 텍스트의 길이.
+  // 이후 편집기 변경분은 이 경계 뒤의 문자만 원격에서 지울 수 있다.
+  int _prefixBeforeNativeCommit = 0;
+  // Enter 뒤 편집기가 이전 줄을 유지하거나 새 줄에서 다시 시작할 수 있다.
+  bool _awaitingEditAfterSubmit = false;
   // 직전 편집값에서 조합 중인 꼬리가 시작된 위치. 유휴 전송으로 원격에
   // 보낸 꼬리와 실제로 입력기가 확정한 앞부분을 구분한다.
   int? _imeTailStart;
+  // 플랫폼이 표시한 조합 범위가 사라지는 순간과 그 다음 편집 문맥을 추적한다.
+  TextEditingValue? _lastMarkedHangul;
+  String? _finishedHangulContext;
   // 즉시 clear 플랫폼(macOS 등)에서 마지막 clear 직전 버퍼에 있던(=이미 보낸)
   // 텍스트. clear가 플랫폼에 닿기 전에 다음 insertText가 그 뒤에 붙어 오면
   // 이 prefix를 복원해 같은 글자를 다시 보내지 않는다.
   String _unlandedClearText = '';
   DateTime? _unlandedClearAt;
+  // 그 clear 직전 버퍼가 조합(marked text) 상태였는지, 그때까지 받은 키 수.
+  bool _unlandedClearWasComposing = false;
+  int _unlandedClearKeyDownCount = 0;
+  int _keyDownCount = 0;
   // Android에서 한글 뒤의 '/' 등 확정 경계는 전송만 한다. 편집값까지
   // 초기화하면 이어지는 한글 입력의 IME 문맥이 끊길 수 있다.
   bool _retainsAndroidImeContext = false;
@@ -159,9 +181,17 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
   // 마지막 하드웨어 키 입력 후 [_deferredClearKeyQuietWindow] 동안 살아 있는
   // 타이머. 활성이면 그 키의 IME 조합 갱신이 아직 도착 중일 수 있다.
   Timer? _hardwareKeyQuietTimer;
+  // 하드웨어 폴백을 기다리는 글자들(누른 순서). 값은 타이머가 만료되면 할 일로,
+  // Enter 같은 터미널 키가 앞지르지 않게 그 자리에서 먼저 실행할 수 있다.
   final Map<Timer, VoidCallback> _pendingHardwareTextInput = {};
+  // 편집값(IME 텍스트)이 바뀐 뒤 [_androidRecentTypingWindow] 동안 살아 있는
+  // 타이머. Enter 직전에 타이핑 중이었는지 본다.
+  Timer? _recentTextEditTimer;
   Timer? _imeIdleCommitTimer;
   Timer? _imeBufferClearTimer;
+  // Android에서 IME의 늦은 마지막 편집을 기다리는 Enter.
+  Timer? _pendingSubmitTimer;
+  VoidCallback? _pendingSubmit;
   Timer? _selectionCopyTimer;
   // xterm Terminal 은 Flutter Listenable 이 아니므로 출력·reflow 갱신을 선택
   // 오버레이의 ListenableBuilder 에 전달하는 브리지. 선택이 있을 때만 알린다.
@@ -499,6 +529,7 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
   // 확실히 잡되 사용자의 빠른 반복 입력('dd', 'aa' 등)은 살리도록 짧게 잡는다.
   // (증상: 빠르게 치면 몇몇 글자 누락, 천천히 치면 정상 — 이슈 #2)
   static const _hardwareTextDedupWindow = Duration(milliseconds: 200);
+  // setEditingState(clear)가 플랫폼 모델에 닿기까지 기다려 줄 최대 시간.
   static const _unlandedClearWindow = Duration(milliseconds: 500);
   // 하드웨어 키 폴백 대기. IME 채널이 살아 있으면 같은 키의 텍스트가 이 전에
   // 도착해 폴백은 발동하지 않으므로, 이 값은 타이핑 지연이 아니라 "IME 조합
@@ -512,6 +543,15 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
   // 문자는 IME가 소비한 키의 라틴 자판값이었던 것이므로 되돌린다.
   static const _unconfirmedHardwareTextWindow = Duration(seconds: 1);
   static const _imeIdleCommitDelay = Duration(milliseconds: 450);
+  // Android 엔진은 IME의 Enter(편집기 동작·키)를 바로 전달하지만, 같은 일괄
+  // 편집 안의 마지막 조합 갱신은 일괄 편집이 끝날 때 보낸다. 빠르게 치고
+  // Enter를 누르면 Enter가 마지막 음절보다 먼저 오므로 이만큼 기다린 뒤 보낸다.
+  static const _androidSubmitSettleDelay = Duration(milliseconds: 60);
+  // 조합 중에 누른 Enter가 조합을 끝내는 편집을 기다려 줄 상한. 그 편집이 오면
+  // 바로 보내므로 상한까지 가는 것은 키보드가 편집을 보내지 않을 때뿐이다.
+  static const _androidSubmitLateEditLimit = Duration(milliseconds: 250);
+  // 이 안에 편집이 있었으면 "타이핑 중에 누른 Enter"로 본다.
+  static const _androidRecentTypingWindow = Duration(milliseconds: 300);
   // 미룬 버퍼 clear가 발동하기 직전에 키가 눌렸다면 그 키의 IME 조합 갱신이
   // 아직 도착하지 않았을 수 있는 창. 하드웨어 폴백(120ms)보다 넉넉히 잡는다.
   static const _deferredClearKeyQuietWindow = Duration(milliseconds: 250);
@@ -537,6 +577,9 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     widget.session.engine.terminal.addListener(_handleTerminalChanged);
     _inputController.addListener(_handleCommittedTextInput);
     _inputFocusNode.addListener(_handleInputFocusChanged);
+    _appLifecycle = AppLifecycleListener(
+      onStateChange: _handleAppLifecycleChanged,
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) => _requestFocus());
   }
 
@@ -553,6 +596,7 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
 
   @override
   void dispose() {
+    _recentTextEditTimer?.cancel();
     widget.session.engine.setViewVisible(this, false);
     TerminalNativeIme.instance.dispose(this);
     _composing.dispose();
@@ -561,6 +605,7 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     _pendingEchoExpiryTimer?.cancel();
     _imeIdleCommitTimer?.cancel();
     _imeBufferClearTimer?.cancel();
+    _pendingSubmitTimer?.cancel();
     _hardwareKeyQuietTimer?.cancel();
     _cancelPendingHardwareTextInput();
     _selectionCopyTimer?.cancel();
@@ -574,6 +619,7 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     _selectionAutoScroller.dispose();
     _magnifierFocus.dispose();
     _selectionGestureActive.dispose();
+    _appLifecycle.dispose();
     _inputFocusNode.dispose();
     _inputController.dispose();
     _mappedInputActivity.dispose();
@@ -581,6 +627,20 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
   }
 
   void _handleTerminalChanged() {
+    final terminal = widget.session.engine.terminal;
+    if (!terminal.reportFocusMode) {
+      _reportedFocus = false;
+    } else if (_inputFocusNode.hasFocus && !_reportedFocus) {
+      // DECSET 1004 can arrive after the view took focus during attach.
+      scheduleMicrotask(() {
+        if (mounted &&
+            _inputFocusNode.hasFocus &&
+            WidgetsBinding.instance.lifecycleState ==
+                AppLifecycleState.resumed) {
+          _reportTerminalFocus(true);
+        }
+      });
+    }
     if (_terminalController.selection != null) _terminalChangeBridge.bump();
     final pendingChanged = _pendingEcho.onScreenChanged(_pendingEchoScreen);
     if (pendingChanged) _schedulePendingEchoExpiry();
@@ -927,10 +987,13 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
   }
 
   void _handleInputFocusChanged() {
+    _reportTerminalFocus(_inputFocusNode.hasFocus);
     if (_inputFocusNode.hasFocus) {
-      TerminalNativeIme.instance.attach(this);
+      TerminalNativeIme.instance.attach(this, orderedText: true);
       _updateNativeImeCaretRect();
     } else {
+      _lastMarkedHangul = null;
+      _finishedHangulContext = null;
       _cancelPendingHardwareTextInput();
       _nativeComposing.value = null;
       TerminalNativeIme.instance.detach(this);
@@ -940,15 +1003,41 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     }
   }
 
+  /// 데스크톱은 창이 비활성화되면 Flutter가 포커스를 거뒀다가 돌려주므로 포커스
+  /// 변경만으로 충분하다. 모바일은 앱을 떠났다 돌아와도 포커스가 그대로라
+  /// 수명주기로 알린다.
+  void _handleAppLifecycleChanged(AppLifecycleState state) {
+    _reportTerminalFocus(
+      state == AppLifecycleState.resumed && _inputFocusNode.hasFocus,
+    );
+  }
+
+  /// 원격 프로그램이 포커스 보고(DECSET 1004)를 켰다면 focus-in/out을 보낸다.
+  /// 작업 이어가기(tmux)는 여러 기기가 붙은 창을 마지막 입력 기기 크기에 맞추는데,
+  /// 화면을 다시 보는 순간의 focus-in으로 이 기기가 창 크기를 되찾는다.
+  void _reportTerminalFocus(bool focused) {
+    final terminal = widget.session.engine.terminal;
+    if (!terminal.reportFocusMode) {
+      _reportedFocus = false;
+      return;
+    }
+    if (_reportedFocus == focused) return;
+    _reportedFocus = focused;
+    terminal.focusInput(focused);
+  }
+
   @override
   void handleNativeImeCommit(String text) {
     if (!mounted) return;
     _traceInput('nativeIme commit "$text"');
+    // WM_IME_CHAR는 앞선 조합 알림 없이 확정만 전달할 수도 있다.
+    if (text.runes.any(_isHangulSyllableOrJamo)) _nativeHangulRevision++;
     _retractUnconfirmedHardwareText(text);
     if (_terminalController.selection != null) {
       _terminalController.clearSelection();
     }
     _sendTextToRemote(_applyStickyCtrl(text));
+    _prefixBeforeNativeCommit = _sentTextInputPrefix.length;
     _scrollTerminalToBottomOnInput();
   }
 
@@ -1179,7 +1268,9 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
         _disableSelectionMode(clearSelection: true);
         _beforeUntrackedRemoteInput();
         key.send(widget.session.engine.terminal);
-        _forgetSentPrefixAfterTerminalKey();
+        _forgetSentPrefixAfterTerminalKey(
+          submitted: key.key == TerminalKey.enter,
+        );
         _scrollTerminalToBottomOnInput();
     }
   }
@@ -1374,10 +1465,74 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
   /// 키보드를 다시 띄울 필요가 없다(깜빡임 방지).
   void _handleImeSubmit([String _ = '']) {
     if (widget.session.status != SessionStatus.connected) return;
-    _flushTextInputBuffer();
-    _sendKeyToRemote(TerminalKey.enter);
-    _releaseTextInputBuffer();
-    _scrollTerminalToBottomOnInput();
+    _submitAfterImeSettles(() {
+      _flushPendingHardwareTextInput();
+      _flushTextInputBuffer();
+      _sendKeyToRemote(TerminalKey.enter);
+      _releaseTextInputBuffer();
+      if (_defersTextInputBufferClear) {
+        _forgetSentPrefixAfterTerminalKey(submitted: true);
+      }
+      _scrollTerminalToBottomOnInput();
+    });
+  }
+
+  /// Enter를 보낸다. Android에서 편집 필드에 입력이 남아 있으면
+  /// [_androidSubmitSettleDelay] 뒤로 미뤄, Enter보다 늦게 오는 IME의 마지막
+  /// 조합 갱신(`안녀`→`안녕`)을 받은 다음 확정한다. 빈 필드의 Enter는 기다릴
+  /// 편집이 없으므로 바로 보낸다.
+  void _submitAfterImeSettles(VoidCallback submit) {
+    _completePendingSubmit();
+    final wait = _androidSubmitWait();
+    if (wait == null) {
+      submit();
+      return;
+    }
+    _traceInput('submit wait ${wait.inMilliseconds}ms for late IME edit');
+    _pendingSubmit = submit;
+    _pendingSubmitTimer = Timer(wait, () {
+      _pendingSubmitTimer = null;
+      final pending = _pendingSubmit;
+      _pendingSubmit = null;
+      if (!mounted || widget.session.status != SessionStatus.connected) return;
+      pending?.call();
+    });
+  }
+
+  /// Android에서 Enter를 보내기 전에 늦은 편집을 기다릴 시간. null이면 바로 보낸다.
+  ///
+  /// - 방금까지 조합 중이었다면 키보드는 Enter와 함께 조합을 끝내는 편집을
+  ///   반드시 보낸다. 그 편집에 마지막 글자가 실려 오는데, 키보드 프로세스와의
+  ///   왕복이 밀리면 60ms를 넘긴다(`ls -al⏎` → `ls -a⏎` + 다음 줄의 `l`).
+  ///   다음 편집이 오면 곧바로 Enter를 보내므로([_handleCommittedTextInput])
+  ///   넉넉히 기다려도 평소 지연은 늘지 않는다.
+  /// - 조합하지 않는 키보드·외장 키보드는 글자를 보낼 때마다 필드를 비워
+  ///   Enter 시점에 필드가 비어 있다. 그래도 방금 타이핑했거나 폴백을 기다리는
+  ///   글자가 있으면 마지막 글자가 아직 오는 중일 수 있어 짧게 기다린다.
+  /// - 한참 쉬었다 누른 Enter, 빈 프롬프트의 Enter는 기다리지 않는다.
+  Duration? _androidSubmitWait() {
+    if (defaultTargetPlatform != TargetPlatform.android) return null;
+    final value = _logicalInputValue();
+    final typedRecently = _recentTextEditTimer?.isActive ?? false;
+    if (typedRecently && _hasActiveComposing(value)) {
+      return _androidSubmitLateEditLimit;
+    }
+    if (value.text.isNotEmpty ||
+        typedRecently ||
+        _pendingHardwareTextInput.isNotEmpty) {
+      return _androidSubmitSettleDelay;
+    }
+    return null;
+  }
+
+  /// 기다리던 Enter를 지금 보낸다. 그 사이 눌린 키가 Enter를 앞지르지 않게 한다.
+  void _completePendingSubmit() {
+    final pending = _pendingSubmit;
+    if (pending == null) return;
+    _pendingSubmitTimer?.cancel();
+    _pendingSubmitTimer = null;
+    _pendingSubmit = null;
+    if (widget.session.status == SessionStatus.connected) pending();
   }
 
   void _prepareReplyOverlayInput() {
@@ -1389,17 +1544,96 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
 
   void _handleCommittedTextInput() {
     if (_clearingInput) return;
+    _recentTextEditTimer?.cancel();
+    _recentTextEditTimer = Timer(_androidRecentTypingWindow, () {});
+    _applyCommittedTextInput();
+    // Enter가 기다리던 늦은 편집이 방금 반영됐다. 더 기다릴 이유가 없다.
+    _completePendingSubmit();
+  }
+
+  bool _acceptWindowsEdit(String text, VoidCallback updateEditor) {
+    if (!TerminalNativeIme.instance.usesOrderedText(this)) return false;
+    // Windows TextHook의 개별 편집이다. 편집기 문맥은 갱신하되, 이미 보낸
+    // 문자열과 비교해서 원격 삭제를 만들지 않는다. 실제 삭제는 키로 온다.
+    _clearingInput = true;
+    try {
+      updateEditor();
+    } finally {
+      _clearingInput = false;
+    }
     _imeIdleCommitTimer?.cancel();
     _imeBufferClearTimer?.cancel();
+    if (_waitingForOrderedClear &&
+        _inputController.text.startsWith(_editorAnchor)) {
+      _waitingForOrderedClear = false;
+      _prefixBeforeNativeCommit = 0;
+    }
+    _sentTextInputPrefix = _logicalInputValue().text;
+    _prefixBeforeNativeCommit = _prefixBeforeNativeCommit.clamp(
+      0,
+      _sentTextInputPrefix.length,
+    );
+    _awaitingEditAfterSubmit = false;
+    _lastMarkedHangul = null;
+    _finishedHangulContext = null;
+    _imeTailStart = null;
+    _lastClearedImeText = '';
+    _lastClearedImeTextAt = null;
+    _unlandedClearText = '';
+    _unlandedClearAt = null;
+    if (text.isNotEmpty) {
+      _sendCommittedText(text);
+      _scrollTerminalToBottomOnInput();
+    }
+    _releaseTextInputBuffer();
+    return true;
+  }
+
+  void _applyCommittedTextInput() {
+    _imeIdleCommitTimer?.cancel();
+    _imeBufferClearTimer?.cancel();
+    if (_waitingForOrderedClear) {
+      final raw = _inputController.text;
+      final previousAnchor = _editorAnchor == _imeBufferAnchor
+          ? _alternateWindowsAnchor
+          : _imeBufferAnchor;
+      if (!raw.startsWith(previousAnchor)) {
+        // 이전 모델에 들어간 마지막 문자까지 이미 보냈다. 새 모델과
+        // diff하면 그 문자들이 Backspace로 되돌려진다.
+        _waitingForOrderedClear = false;
+        _sentTextInputPrefix = '';
+        _prefixBeforeNativeCommit = 0;
+        if (raw.startsWith(_editorAnchor)) {
+          _unlandedClearText = '';
+          _unlandedClearAt = null;
+          _lastClearedImeText = '';
+          _lastClearedImeTextAt = null;
+        }
+      }
+    }
     final value = _logicalInputValue();
     final text = value.text;
     _traceInput('textCommit candidate ${_describeEditingValue(value)}');
-    if (_restartedHangulComposition(text)) {
+    if (_awaitingEditAfterSubmit && text != _sentTextInputPrefix) {
+      _awaitingEditAfterSubmit = false;
+      if (!text.startsWith(_sentTextInputPrefix)) {
+        // 새 줄을 이전 줄과 diff하면 공통 영문은 빠지고 한글 길이만큼
+        // Backspace가 새 줄로 전송된다. 새 문맥은 빈 prefix에서 시작한다.
+        _sentTextInputPrefix = '';
+        _prefixBeforeNativeCommit = 0;
+        _imeTailStart = null;
+      }
+    }
+    final wasFinished = _finishedHangulContext != null;
+    final transition = _observeHangulComposition(value);
+    if (transition == _HangulTransition.newContext ||
+        _restartedHangulComposition(text)) {
       // 빈 값 뒤 이전 문맥이 다시 붙어 올 경우에는 이미 보낸 부분을
       // 한 번만 인정한다. 새 조합으로 바로 넘어갔다면 새로 추적한다.
       _traceInput('textCommit restart Hangul context');
       if (text.isEmpty) _rememberClearedPrefix(_sentTextInputPrefix);
       _sentTextInputPrefix = '';
+      _prefixBeforeNativeCommit = 0;
       _lastClearedImeText = '';
       _lastClearedImeTextAt = null;
     }
@@ -1408,11 +1642,14 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
       // 데스크톱의 지연 clear와 Android의 문맥 보존에서는 버퍼에 남은
       // 텍스트가 이미 전송됐을 수 있다. 끝까지 지웠다면 서버에서도 지운다.
       // (백스페이스 방식 IME의 중간 '' 상태는 prefix가 비어 있어 영향 없음.)
-      if ((_defersTextInputBufferClear || _retainsAndroidImeContext) &&
+      if ((_defersTextInputBufferClear ||
+              _retainsAndroidImeContext ||
+              wasFinished) &&
           _sentTextInputPrefix.isNotEmpty) {
         _sendNewCommittedPrefix('', 0);
       }
       _sentTextInputPrefix = '';
+      _prefixBeforeNativeCommit = 0;
       _retainsAndroidImeContext = false;
       _updateComposingText(null);
       // IME가 Backspace 등으로 anchor까지 지웠다면 즉시 복구한다. 빈
@@ -1422,10 +1659,34 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
       }
       return;
     }
+    if (_isUnlandedComposingRecommit(value)) {
+      _traceInput('textCommit skip composing recommit "$text"');
+      _clearTextInputBuffer();
+      return;
+    }
     _scrollTerminalToBottomOnInput();
     _retractUnconfirmedHardwareText(text);
     _restoreStaleImePrefixIfNeeded(text);
     _restoreUnlandedClearPrefixIfNeeded(text);
+
+    if (TerminalNativeIme.instance.usesOrderedText(this) &&
+        !_hasActiveComposing(value)) {
+      // 이 모드에서는 러너가 조합 중인 음절을 별도로 표시하고, 편집기로는
+      // 확정만 보낸다. 키 대기열에서 꺼낸 순서대로 즉시 원격에 반영한다.
+      _updateComposingText(null);
+      if (_sendNewCommittedPrefix(text, text.length)) _releaseTextInputBuffer();
+      return;
+    }
+
+    if (transition == _HangulTransition.finished) {
+      // 조합 종료가 확인된 음절은 다음 편집값이나 유휴 타이머를 기다리지 않는다.
+      // 편집기는 유지해야 누적 문맥을 쓰는 입력기가 다음 음절을 이어 쓸 수 있다.
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        _retainsAndroidImeContext = true;
+      }
+      _commitImeTextWithoutClearing();
+      return;
+    }
 
     if (_shouldBufferImeText(value)) {
       final committedEnd = _committedPrefixEndForImeText(value);
@@ -1434,6 +1695,15 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
         _sendNewCommittedPrefix(text, committedEnd);
       }
       if (_hasActiveComposing(value)) {
+        // 일부 Android 키보드는 `안녕?`처럼 문장 부호까지 조합 범위에 넣는다.
+        // 부호는 더 조합되지 않으므로 유휴 시간을 기다리지 않고 바로 보낸다.
+        // 키보드가 조합을 이어 고치면 prefix 비교가 차이만 다시 맞춘다.
+        if (defaultTargetPlatform == TargetPlatform.android &&
+            _endsWithAsciiPunctuation(text)) {
+          _retainsAndroidImeContext = true;
+          _commitImeTextWithoutClearing();
+          return;
+        }
         // 조합 중인 꼬리(예: Android Gboard의 마지막 음절)는 서버로 보내지
         // 않고 커서 위치에 로컬로 표시한다. 다음 입력에서 확정 prefix로
         // 전송되거나 Enter/다음 키 시 flush된다. (xterm의 onComposing 패턴)
@@ -1465,6 +1735,13 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     }
 
     _updateComposingText(null);
+    // 추천을 켠 Android 키보드(Gboard 등)는 영문도 단어 전체를 조합 범위로
+    // 들고 있다. 여기서 필드를 비우면 키보드가 단어 전체를 다시 넣어
+    // `make`가 `mmamakmake`로 전송된다. 보낸 글자만 기록하고 문맥을 보존한다.
+    if (defaultTargetPlatform == TargetPlatform.android &&
+        _hasActiveComposing(value)) {
+      _retainsAndroidImeContext = true;
+    }
     if (_sendNewCommittedPrefix(text, text.length) &&
         !_retainsAndroidImeContext) {
       _releaseTextInputBuffer();
@@ -1502,6 +1779,47 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     return value.composing.isValid && !value.composing.isCollapsed;
   }
 
+  /// 입력기가 명시한 조합 종료와 한 음절짜리 새 편집 문맥을 구분한다.
+  /// 조합 범위를 생략하는 입력기는 기존 유휴 확정과 변경분 전송을 따른다.
+  _HangulTransition _observeHangulComposition(TextEditingValue value) {
+    final text = value.text;
+    final marked = _lastMarkedHangul;
+    final active = _hasActiveComposing(value);
+    final endsInHangul =
+        text.isNotEmpty &&
+        _isHangulSyllableOrJamo(text.codeUnitAt(text.length - 1));
+    // 한 음절씩 완료하는 입력기는 다음 조합을 빈 편집 문맥에서 시작한다.
+    // 누적 편집값이라면 새 조합 앞에 이미 보낸 부분이 그대로 남는다.
+    final freshAfterCommit =
+        _finishedHangulContext != null &&
+        active &&
+        value.composing.start == 0 &&
+        value.composing.end == text.length &&
+        text.length == 1 &&
+        endsInHangul;
+    final finished =
+        _inputFocusNode.hasFocus &&
+        marked != null &&
+        !active &&
+        endsInHangul &&
+        value.selection.isCollapsed &&
+        value.selection.extentOffset == text.length &&
+        text.length > marked.composing.start &&
+        text.startsWith(marked.text.substring(0, marked.composing.start));
+    _lastMarkedHangul =
+        active && value.composing.end == text.length && endsInHangul
+        ? value
+        : null;
+    if (finished) {
+      _finishedHangulContext = text;
+      return _HangulTransition.finished;
+    }
+    if (active || text != _finishedHangulContext) _finishedHangulContext = null;
+    return freshAfterCommit
+        ? _HangulTransition.newContext
+        : _HangulTransition.update;
+  }
+
   /// 데스크톱 IME가 조합 중에 편집 문맥을 통째로 교체한 경우.
   /// '배포ㅎ' → '해' 또는 '배포ㅎ' → '' → '해'에서 '배포'는 이미 확정됐다.
   /// 한 음절의 재조합('하' → '한')과 앞부분을 남기는 실제 삭제는 diff에 맡긴다.
@@ -1526,9 +1844,20 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     // 백스페이스를 보내 서버 상태를 맞춘 뒤 새 글자를 보낸다. 이렇게 하지 않으면
     // 갈라진 prefix가 통째로 재전송되어 한글이 중복·깨져 들어간다.
     final common = _commonPrefixLength(_sentTextInputPrefix, committedText);
-    final deleteCount = _sentTextInputPrefix.length - common;
+    final firstDeletable = common < _prefixBeforeNativeCommit
+        ? _prefixBeforeNativeCommit
+        : common;
+    final deleteCount = _sentTextInputPrefix
+        .substring(firstDeletable)
+        .runes
+        .length;
     final nextText = committedText.substring(common);
-    if (deleteCount == 0 && nextText.isEmpty) return false;
+    if (common < _prefixBeforeNativeCommit) _prefixBeforeNativeCommit = common;
+    if (deleteCount == 0 && nextText.isEmpty) {
+      // 이전 공백의 제거처럼 원격 입력이 없는 변경도 다음 diff의 기준이다.
+      _sentTextInputPrefix = committedText;
+      return false;
+    }
 
     if (deleteCount > 0) {
       _traceInput(
@@ -1546,13 +1875,17 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     return true;
   }
 
-  /// 두 문자열의 공통 prefix 길이(코드 유닛 기준). 완성형 한글·자모는 모두 BMP
-  /// 단일 코드 유닛이라 음절 단위 비교가 정확하다.
+  /// substring에 쓸 UTF-16 오프셋을 돌려준다. 서로 다른 이모지가 같은 상위
+  /// 서로게이트로 시작해도 문자 중간에서 잘라 원격에 보내지 않는다.
   int _commonPrefixLength(String a, String b) {
     final max = a.length < b.length ? a.length : b.length;
     var i = 0;
     while (i < max && a.codeUnitAt(i) == b.codeUnitAt(i)) {
       i++;
+    }
+    if (i > 0 && i < max) {
+      final last = a.codeUnitAt(i - 1);
+      if (last >= 0xd800 && last <= 0xdbff) return i - 1;
     }
     return i;
   }
@@ -1725,18 +2058,41 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     });
   }
 
-  void _rememberClearedPrefix(String text) {
+  void _rememberClearedPrefix(String text, {bool wasComposing = false}) {
     _unlandedClearText = text;
     _unlandedClearAt = DateTime.now();
+    _unlandedClearWasComposing = wasComposing;
+    _unlandedClearKeyDownCount = _keyDownCount;
   }
 
   void _clearTextInputBuffer() {
-    final cleared = _logicalInputValue().text;
-    if (cleared.isNotEmpty) _rememberClearedPrefix(cleared);
+    final ordered = TerminalNativeIme.instance.usesOrderedText(this);
+    // 이전 clear가 적용되기 전에 두 번 바꾸면 같은 anchor를 재사용하게 된다.
+    if (ordered && _waitingForOrderedClear) return;
+    final clearedValue = _logicalInputValue();
+    final cleared = clearedValue.text;
+    if (cleared.isNotEmpty) {
+      _rememberClearedPrefix(
+        cleared,
+        wasComposing: _hasActiveComposing(clearedValue),
+      );
+    }
+    _waitingForOrderedClear = ordered;
+    _editorAnchor = ordered && _editorAnchor == _imeBufferAnchor
+        ? _alternateWindowsAnchor
+        : _imeBufferAnchor;
     _clearingInput = true;
-    _inputController.value = _emptyImeEditingValue;
-    _sentTextInputPrefix = '';
+    _inputController.value = _emptyImeEditingValue.copyWith(
+      text: _editorAnchor,
+    );
+    _awaitingEditAfterSubmit = false;
+    if (!ordered) {
+      _sentTextInputPrefix = '';
+      _prefixBeforeNativeCommit = 0;
+    }
     _imeTailStart = null;
+    _lastMarkedHangul = null;
+    _finishedHangulContext = null;
     _retainsAndroidImeContext = false;
     _clearingInput = false;
     _updateComposingText(null);
@@ -1747,7 +2103,12 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
   /// 교체하는 경우에는 원본을 그대로 받아 여러 플랫폼의 입력 방식을 함께 지원한다.
   TextEditingValue _logicalInputValue() {
     final value = _inputController.value;
-    if (!value.text.startsWith(_imeBufferAnchor)) return value;
+    if (!value.text.startsWith(_imeBufferAnchor) &&
+        !((_waitingForOrderedClear ||
+                _editorAnchor == _alternateWindowsAnchor) &&
+            value.text.startsWith(_alternateWindowsAnchor))) {
+      return value;
+    }
 
     final text = value.text.substring(_imeBufferAnchor.length);
     int shiftOffset(int offset) {
@@ -1775,6 +2136,7 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
   }
 
   void _scheduleHardwareTextInput(String text) {
+    if (TerminalNativeIme.instance.usesOrderedText(this)) return;
     final revision = _nativeHangulRevision;
     final composing = _nativeComposing.value;
     final letter = text.length == 1 && _isAsciiLetter(text.codeUnitAt(0));
@@ -1785,6 +2147,7 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     }
     void sendIfStillUnsent() {
       if (!mounted ||
+          TerminalNativeIme.instance.usesOrderedText(this) ||
           _guiEnabled ||
           !_inputFocusNode.hasFocus ||
           !_isCurrentRoute ||
@@ -2065,6 +2428,25 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     _traceInput('textCommit restore unlanded clear prefix "$stale"');
   }
 
+  /// macOS 한글 입력기는 영문 모드에서도 공백을 marked text(`" "`, composing
+  /// 0:1)로 먼저 올리고, 곧바로 같은 공백을 확정(composing 없음)해 한 번 더
+  /// 올린다. 첫 값은 ASCII라 바로 보내고 clear하므로, 두 번째 값이 그대로 오면
+  /// 공백이 두 번 나간다. 중복 제거 큐도 공백 하나만큼 어긋나 뒤따르는 글자의
+  /// 하드웨어 폴백까지 다시 나간다(`git pull` → `git  pupll`).
+  ///
+  /// 사용자가 같은 글자를 다시 친 경우에는 반드시 그 사이에 키 이벤트가 온다.
+  /// 조합 상태로 지운 텍스트가 키 이벤트 없이 조합만 풀린 채 다시 오면 IME의
+  /// 확정 에코로 보고 보내지 않는다.
+  bool _isUnlandedComposingRecommit(TextEditingValue value) {
+    if (usesSoftKeyboard || !_unlandedClearWasComposing) return false;
+    if (_hasActiveComposing(value) || value.text != _unlandedClearText) {
+      return false;
+    }
+    if (_keyDownCount != _unlandedClearKeyDownCount) return false;
+    final at = _unlandedClearAt;
+    return at != null && DateTime.now().difference(at) <= _unlandedClearWindow;
+  }
+
   bool _looksLikeStaleHangulEdit(String staleText, String text) {
     if (text.isEmpty || staleText.isEmpty) return false;
     if (!_isHangulSyllableOrJamo(staleText.runes.last)) return false;
@@ -2116,21 +2498,26 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
+    _keyDownCount++;
+    _completePendingSubmit();
     _hardwareKeyQuietTimer?.cancel();
     _hardwareKeyQuietTimer = Timer(_deferredClearKeyQuietWindow, () {});
     _scrollTerminalToBottomOnInput();
     final key = _terminalKeyFor(event.logicalKey);
+    if (key == TerminalKey.backspace || key == TerminalKey.delete) {
+      _finishedHangulContext = null;
+    }
     final ctrl =
         HardwareKeyboard.instance.isControlPressed && _controlModifierActive;
     final alt = HardwareKeyboard.instance.isAltPressed && _altModifierActive;
     final meta = HardwareKeyboard.instance.isMetaPressed && _metaModifierActive;
     final shift =
         HardwareKeyboard.instance.isShiftPressed && _shiftModifierActive;
-    // 네이티브 조합은 숨은 EditableText에 들어 있지 않다. 자모를 교체하는
-    // Backspace가 그 필드의 직전 영문이나 원격의 확정 음절을 지우지 않게
-    // Flutter 편집 동작도 건너뛰고 Windows 입력기에 맡긴다.
+    // 순서 보장 러너는 키를 받은 순간 조합용 Backspace를 처리한다.
+    // 여기서 다시 판단하면 이미 다음 음절의 조합 표시를 보고 있을 수 있다.
     if (_nativeComposing.value != null &&
         event.logicalKey == LogicalKeyboardKey.backspace &&
+        !TerminalNativeIme.instance.filtersImeBackspace(this) &&
         !ctrl &&
         !alt &&
         !meta) {
@@ -2236,19 +2623,28 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     }
     if (key != null &&
         (ctrl || alt || meta || _isNonPrintableKey(event.logicalKey))) {
-      if (!ctrl && !alt && !meta) _flushPendingHardwareTextInput();
-      if (!ctrl &&
+      final flushFirst =
+          !ctrl &&
           !alt &&
           !meta &&
-          _shouldFlushBeforeTerminalKey(event.logicalKey)) {
-        _flushTextInputBuffer();
+          _shouldFlushBeforeTerminalKey(event.logicalKey);
+      final logicalKey = event.logicalKey;
+      void send() {
+        if (!ctrl && !alt && !meta) _flushPendingHardwareTextInput();
+        if (flushFirst) _flushTextInputBuffer();
+        _sendKeyToRemote(key, ctrl: ctrl, alt: alt, shift: shift);
+        _discardStaleImeBufferAfterServerEdit(logicalKey);
+        // Enter, Tab, 커서 이동, Ctrl 조합 등 여기로 오는 모든 키는 커서 위치나
+        // 줄 맥락을 바꾼다. 그 뒤로는 "이미 보낸 prefix가 커서 바로 앞에 있다"는
+        // 전제가 깨지므로 shadow와 복원 후보를 버린다.
+        _forgetSentPrefixAfterTerminalKey(submitted: _isEnterKey(logicalKey));
       }
-      _sendKeyToRemote(key, ctrl: ctrl, alt: alt, shift: shift);
-      _discardStaleImeBufferAfterServerEdit(event.logicalKey);
-      // Enter, Tab, 커서 이동, Ctrl 조합 등 여기로 오는 모든 키는 커서 위치나
-      // 줄 맥락을 바꾼다. 그 뒤로는 "이미 보낸 prefix가 커서 바로 앞에 있다"는
-      // 전제가 깨지므로 shadow와 복원 후보를 버린다.
-      _forgetSentPrefixAfterTerminalKey();
+
+      if (flushFirst && _isEnterKey(logicalKey)) {
+        _submitAfterImeSettles(send);
+      } else {
+        send();
+      }
       return KeyEventResult.handled;
     }
 
@@ -2274,6 +2670,7 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
   }
 
   void _sendLineFeedInput() {
+    _flushPendingHardwareTextInput();
     _flushTextInputBuffer();
     if (_terminalController.selection != null) {
       _terminalController.clearSelection();
@@ -2502,7 +2899,9 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
   /// [_restoreStaleImePrefixIfNeeded]가 죽은 prefix를 되살린다. 실제로
   /// `괜찮은` + Enter 뒤 새 줄에서 `괜`을 치면 이전 줄 기준으로 백스페이스
   /// 두 개가 새 줄로 나갔다.
-  void _forgetSentPrefixAfterTerminalKey() {
+  void _forgetSentPrefixAfterTerminalKey({required bool submitted}) {
+    _lastMarkedHangul = null;
+    _finishedHangulContext = null;
     // Enter·커서 이동 뒤에는 하드웨어로 보낸 문자가 더 이상 커서 앞에 없으므로
     // 되돌리기 후보에서도 제외한다(백스페이스가 엉뚱한 글자를 지우지 않게).
     _unconfirmedHardwareText = '';
@@ -2518,9 +2917,21 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     // clear를 미룬 버퍼(Windows)는 전부 전송된 텍스트가 아직 편집값에 남아
     // 있다. shadow를 비우면 다음 갱신에서 그 텍스트가 새 입력으로 재전송되므로,
     // 버퍼 텍스트 전체를 "이미 보낸 것"으로 유지해 diff가 꼬리만 보게 한다.
-    _sentTextInputPrefix = _textInputBufferReleased
-        ? _logicalInputValue().text
-        : '';
+    if (!_waitingForOrderedClear) {
+      _sentTextInputPrefix = _textInputBufferReleased
+          ? _logicalInputValue().text
+          : '';
+    }
+    _prefixBeforeNativeCommit = _prefixBeforeNativeCommit.clamp(
+      0,
+      _sentTextInputPrefix.length,
+    );
+    if (submitted && _sentTextInputPrefix.isNotEmpty) {
+      _awaitingEditAfterSubmit = true;
+      _prefixBeforeNativeCommit = _sentTextInputPrefix.length;
+      _unlandedClearText = '';
+      _unlandedClearAt = null;
+    }
     _lastClearedImeText = '';
     _lastClearedImeTextAt = null;
   }
@@ -2553,6 +2964,22 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
   }) {
     final value = _logicalInputValue();
     if (value.text.isEmpty || ctrl || alt || meta) return false;
+    if (TerminalNativeIme.instance.usesOrderedText(this) &&
+        !_hasActiveComposing(value) &&
+        (key == LogicalKeyboardKey.backspace ||
+            key == LogicalKeyboardKey.delete)) {
+      // 편집기의 selection은 원격 커서가 아니다. 실제 편집 키는 원격으로
+      // 한 번만 보내고, 네이티브 조합 중인 Backspace는 위에서 IME에 맡긴다.
+      return false;
+    }
+    // 편집기에 이전 문맥만 남았다면 사용자가 누른 삭제 키는 원격 커서에 적용한다.
+    if ((key == LogicalKeyboardKey.backspace ||
+            key == LogicalKeyboardKey.delete) &&
+        !_hasActiveComposing(value) &&
+        _prefixBeforeNativeCommit == value.text.length &&
+        value.text == _sentTextInputPrefix) {
+      return false;
+    }
     return switch (key) {
       LogicalKeyboardKey.backspace || LogicalKeyboardKey.delete => true,
       // Escape는 조합을 취소할 수 있을 때만 IME에 넘긴다. clear를 미룬 버퍼
@@ -2606,6 +3033,15 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
     if (text.isEmpty) return false;
     final last = text.runes.last;
     return !_isHangulSyllableOrJamo(last);
+  }
+
+  /// 마지막 문자가 ASCII 문장 부호·공백인지. 로마자 조합(`かn`)의 영문은 제외한다.
+  bool _endsWithAsciiPunctuation(String text) {
+    if (text.isEmpty) return false;
+    final last = text.runes.last;
+    if (last > 0x7F) return false;
+    final isDigit = last >= 0x30 && last <= 0x39;
+    return !isDigit && !_isAsciiLetter(last);
   }
 
   bool _isAsciiLetter(int code) =>
@@ -2918,7 +3354,7 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
       }
     }
     paneActions['terminalGui'] = () =>
-        ref.read(terminalGuiModesProvider.notifier).toggle(widget.session.id);
+        openTerminalDocument(ref, widget.session.id);
     final paneHeader = widget.paneHeaderBuilder?.call(paneActions);
     Widget withPaneHeader(Widget body) => paneHeader == null
         ? body
@@ -2930,7 +3366,7 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
           );
     switch (widget.session.status) {
       case SessionStatus.connecting:
-        return withPaneHeader(const Center(child: CircularProgressIndicator()));
+        return withPaneHeader(_ConnectingView(onRetry: widget.onRetry));
       case SessionStatus.error:
         return withPaneHeader(
           _SessionErrorView(
@@ -2970,6 +3406,15 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
                 ),
             if (widget.session.fellBackToDirectSsh)
               _DirectSshFallbackNotice(onEditHost: widget.onEditHost),
+            if (widget.session.resumePending)
+              _ResumePendingNotice(
+                onResume: () => ref
+                    .read(sessionManagerProvider.notifier)
+                    .resumeRestoredSession(widget.session.id),
+                onResumeAll: () => ref
+                    .read(sessionManagerProvider.notifier)
+                    .resumeAllRestoredSessions(),
+              ),
             Expanded(
               child: TerminalGuiSurface(
                 terminalInputActivity: _replyInputActivity,
@@ -3026,6 +3471,14 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
                 ),
             if (widget.session.fellBackToDirectSsh)
               _DirectSshFallbackNotice(onEditHost: widget.onEditHost),
+            if (widget.session.host.isLocalShell)
+              SessionRecoveryNotice(
+                sessionId: widget.session.id,
+                onRunCommand: (command) {
+                  widget.session.engine.terminal.textInput('$command\r');
+                  _requestFocus();
+                },
+              ),
             Expanded(
               child: TerminalGuiSurface(
                 terminalInputActivity: _replyInputActivity,
@@ -3108,6 +3561,7 @@ class _SessionTerminalViewState extends ConsumerState<SessionTerminalView>
                             fontFamily: settings.terminalFontFamily,
                             fontFallback: settings.fontFallback,
                             onSubmitted: _handleImeSubmit,
+                            onWindowsEdit: _acceptWindowsEdit,
                             onContentInserted: _handleContentInserted,
                           ),
                         ),
@@ -3307,6 +3761,7 @@ class _TerminalImeInputLayer extends StatelessWidget {
     required this.fontFamily,
     required this.fontFallback,
     required this.onSubmitted,
+    required this.onWindowsEdit,
     required this.onContentInserted,
   });
 
@@ -3317,11 +3772,15 @@ class _TerminalImeInputLayer extends StatelessWidget {
   final String fontFamily;
   final List<String> fontFallback;
   final ValueChanged<String> onSubmitted;
+  final bool Function(String text, VoidCallback updateEditor) onWindowsEdit;
   final ValueChanged<KeyboardInsertedContent> onContentInserted;
 
   @override
   Widget build(BuildContext context) {
     final height = (fontSize * 1.35).clamp(18.0, 40.0);
+    final createEditor = TerminalNativeIme.platformSupported
+        ? _WindowsTerminalEditor.new
+        : EditableText.new;
 
     return Positioned(
       left: 14,
@@ -3330,7 +3789,7 @@ class _TerminalImeInputLayer extends StatelessWidget {
       height: height,
       child: IgnorePointer(
         child: ClipRect(
-          child: EditableText(
+          child: createEditor(
             key: editableTextKey,
             controller: controller,
             focusNode: focusNode,
@@ -3371,6 +3830,79 @@ class _TerminalImeInputLayer extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+class _WindowsTerminalEditor extends EditableText {
+  _WindowsTerminalEditor({
+    super.key,
+    required super.controller,
+    required super.focusNode,
+    required super.style,
+    required super.cursorColor,
+    required super.backgroundCursorColor,
+    super.autofocus,
+    super.rendererIgnoresPointer,
+    super.enableInteractiveSelection,
+    super.selectionColor,
+    super.showCursor,
+    super.cursorWidth,
+    super.keyboardType,
+    super.textInputAction,
+    super.onEditingComplete,
+    super.autocorrect,
+    super.enableSuggestions,
+    super.enableIMEPersonalizedLearning,
+    super.maxLines,
+    super.scrollPadding,
+    super.contentInsertionConfiguration,
+  });
+
+  @override
+  EditableTextState createState() => _WindowsTerminalEditorState();
+}
+
+class _WindowsTerminalEditorState extends EditableTextState
+    implements DeltaTextInputClient {
+  @override
+  TextInputConfiguration get textInputConfiguration =>
+      super.textInputConfiguration.copyWith(enableDeltaModel: true);
+
+  @override
+  void updateEditingValueWithDeltas(List<TextEditingDelta> deltas) {
+    final layer = context
+        .findAncestorWidgetOfExactType<_TerminalImeInputLayer>()!;
+    for (final delta in deltas) {
+      final current = widget.controller.value;
+      // 커서 알림의 오프셋은 oldText 기준이다. 이를 다른 문서에 적용하면
+      // delta.apply가 예전 문자열까지 복원해 터미널에 삭제 키를 보낸다.
+      if (delta is TextEditingDeltaNonTextUpdate &&
+          delta.oldText != current.text &&
+          delta.composing.isCollapsed &&
+          current.composing.isCollapsed) {
+        continue;
+      }
+      final next = delta.apply(current);
+      void updateEditor() => updateEditingValue(next);
+      // TextHook도 숨은 편집기에 선택 범위가 있으면 replacement로 온다.
+      // 그 선택 범위는 원격 터미널에서 사용자가 지울 범위가 아니다.
+      final committed = switch (delta) {
+        TextEditingDeltaInsertion(:final textInserted) => textInserted,
+        TextEditingDeltaReplacement(:final replacementText)
+            when current.composing.isCollapsed =>
+          replacementText,
+        // Flutter는 선택 범위가 짧아진 갱신도 삭제로 분류한다. 네이티브
+        // 조합과 실제 Backspace를 별도로 받는 경우에는 로컬 편집만 반영한다.
+        TextEditingDeltaDeletion() when current.composing.isCollapsed => '',
+        _ => null,
+      };
+      if (committed != null &&
+          delta.composing.isCollapsed &&
+          layer.onWindowsEdit(committed, updateEditor)) {
+        continue;
+      }
+      updateEditor();
+    }
   }
 }
 
@@ -3490,6 +4022,101 @@ class _CopySheet extends StatelessWidget {
   }
 }
 
+/// 자동 재연결이 진행 중인 화면. 네트워크가 반쯤 죽어 연결 시도가 오래
+/// 걸리는 동안에도 사용자가 즉시 "다시 연결"로 새 연결을 시작할 수 있다.
+class _ConnectingView extends StatelessWidget {
+  const _ConnectingView({this.onRetry});
+
+  final VoidCallback? onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const CircularProgressIndicator(),
+          const SizedBox(height: 16),
+          const Text(
+            '연결 중…',
+            style: TextStyle(color: VibeColors.onSurfaceMuted, fontSize: 13),
+          ),
+          if (onRetry != null) ...[
+            const SizedBox(height: 12),
+            TextButton.icon(
+              key: const ValueKey('connecting-retry'),
+              onPressed: onRetry,
+              icon: const Icon(Icons.refresh, size: 18),
+              label: const Text('다시 연결'),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// 앱 시작 복원 뒤 아직 연결을 시작하지 않은 원격 탭에 띄우는 안내.
+class _ResumePendingNotice extends ConsumerWidget {
+  const _ResumePendingNotice({
+    required this.onResume,
+    required this.onResumeAll,
+  });
+
+  final VoidCallback onResume;
+  final VoidCallback onResumeAll;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final pendingCount = ref.watch(
+      sessionManagerProvider.select(
+        (sessions) => sessions.where((s) => s.resumePending).length,
+      ),
+    );
+    return Container(
+      key: const ValueKey('resume-pending-notice'),
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+      decoration: BoxDecoration(
+        color: VibeColors.accent.withValues(alpha: 0.10),
+        border: const Border(bottom: BorderSide(color: VibeColors.accent)),
+      ),
+      child: Wrap(
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        runSpacing: 4,
+        children: [
+          const Icon(
+            Icons.pause_circle_outline,
+            size: 18,
+            color: VibeColors.accent,
+          ),
+          const Text(
+            '앱을 다시 시작했습니다. 이 탭은 연결을 재개할 때까지 기다립니다.',
+            style: TextStyle(
+              color: VibeColors.onSurfaceMuted,
+              fontSize: 12,
+              height: 1.35,
+            ),
+          ),
+          FilledButton.tonalIcon(
+            key: const ValueKey('resume-session'),
+            onPressed: onResume,
+            icon: const Icon(Icons.play_arrow, size: 16),
+            label: const Text('연결 재개'),
+          ),
+          if (pendingCount > 1)
+            TextButton(
+              key: const ValueKey('resume-all-sessions'),
+              onPressed: onResumeAll,
+              child: Text('모두 연결 재개 ($pendingCount)'),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 class _DirectSshFallbackNotice extends StatelessWidget {
   const _DirectSshFallbackNotice({this.onEditHost});
 
@@ -3572,6 +4199,8 @@ class _TerminalHeader extends ConsumerWidget {
     final items = ref.watch(
       appSettingsProvider.select((s) => s.terminalHeaderItems),
     );
+    final compact = context.isCompact;
+    final iconSize = compact ? 18.0 : 16.0;
 
     // 토큰 하나를 헤더 아이콘 버튼으로. 알 수 없는 토큰은 null로 건너뛴다.
     Widget? headerItem(String token) {
@@ -3592,103 +4221,107 @@ class _TerminalHeader extends ConsumerWidget {
       return IconButton(
         tooltip: def.label,
         onPressed: onTap,
-        icon: Icon(def.icon ?? Icons.help_outline, size: 18),
+        icon: Icon(def.icon ?? Icons.help_outline, size: iconSize),
       );
     }
 
     return Container(
-      height: 44,
+      // 데스크톱은 터미널에 자리를 더 주려고 낮게, 터치 기기는 누르기 쉽게 둔다.
+      height: compact ? 44 : 32,
       decoration: const BoxDecoration(
         color: VibeColors.surface,
         border: Border(bottom: BorderSide(color: VibeColors.borderSoft)),
       ),
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          // 데스크톱 좌측 묶음의 고정 폭(상태점 8 + 간격 10). 액션 상한에서 이만큼을
-          // 남겨 두지 않으면 좌측 Row가 0에 가까운 폭을 받아 대신 넘친다.
-          const leadingMinWidth = 18.0;
-          final actionsMaxWidth =
-              (constraints.maxWidth -
-                      (context.isCompact ? 0.0 : leadingMinWidth))
-                  .clamp(0.0, double.infinity);
-          return Row(
-            children: [
-              // 모바일은 AppBar가 이미 세션명을 보여주므로, 여기서는 세션명·상태점
-              // 대신 연결 지속 시간(상태는 글자 색)으로 대체한다.
-              // 데스크톱은 AppBar가 없으므로 상태점 + 세션명을 유지한다.
-              //
-              // 좌측 묶음을 Expanded 하나로 모아 두면 Row의 비-flex 자식이 우측
-              // 액션뿐이라, 아래 상한만으로 넘침을 막을 수 있다.
-              Expanded(
-                child: context.isCompact
-                    ? _SessionStatusLine(session: session)
-                    : Row(
-                        children: [
-                          Container(
-                            width: 8,
-                            height: 8,
-                            decoration: BoxDecoration(
-                              color: _statusColor,
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Text(
-                              session.displayName,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: VibeColors.onSurface,
-                                fontWeight: FontWeight.w700,
-                                fontSize: 13,
+      padding: EdgeInsets.symmetric(horizontal: compact ? 12 : 10),
+      child: IconButtonTheme(
+        data: compact ? IconButtonTheme.of(context) : compactPaneIconButtons,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            // 데스크톱 좌측 묶음의 고정 폭(상태점 8 + 간격 10). 액션 상한에서 이만큼을
+            // 남겨 두지 않으면 좌측 Row가 0에 가까운 폭을 받아 대신 넘친다.
+            const leadingMinWidth = 18.0;
+            final actionsMaxWidth =
+                (constraints.maxWidth -
+                        (context.isCompact ? 0.0 : leadingMinWidth))
+                    .clamp(0.0, double.infinity);
+            return Row(
+              children: [
+                // 모바일은 AppBar가 이미 세션명을 보여주므로, 여기서는 세션명·상태점
+                // 대신 연결 지속 시간(상태는 글자 색)으로 대체한다.
+                // 데스크톱은 AppBar가 없으므로 상태점 + 세션명을 유지한다.
+                //
+                // 좌측 묶음을 Expanded 하나로 모아 두면 Row의 비-flex 자식이 우측
+                // 액션뿐이라, 아래 상한만으로 넘침을 막을 수 있다.
+                Expanded(
+                  child: context.isCompact
+                      ? _SessionStatusLine(session: session)
+                      : Row(
+                          children: [
+                            Container(
+                              width: 8,
+                              height: 8,
+                              decoration: BoxDecoration(
+                                color: _statusColor,
+                                shape: BoxShape.circle,
                               ),
                             ),
-                          ),
-                        ],
-                      ),
-              ),
-              // 우측 액션이 헤더 폭을 넘으면 가로 스크롤되도록 감싼다(모바일 대응).
-              //
-              // Row의 비-flex 자식은 주축 제약이 무한이어서 스크롤 뷰가 내용 폭을
-              // 그대로 가져간다. 액션이 늘어나면 Expanded가 0이 되고도 헤더를
-              // 넘치므로, 헤더 안쪽 폭을 상한으로 걸어 넘침 대신 스크롤로 흐르게 한다.
-              ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: actionsMaxWidth),
-                child: _HeaderActions(
-                  children: [
-                    if (!items.contains('retry')) ...[
-                      TerminalTouchModeButton(
-                        sessionId: session.id,
-                        enabled: session.status == SessionStatus.connected,
-                        iconSize: 18,
-                      ),
-                      TerminalGuiModeButton(
-                        sessionId: session.id,
-                        iconSize: 18,
-                      ),
-                    ],
-                    for (final token in items) ...[
-                      if (token == 'retry') ...[
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                session.displayName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: VibeColors.onSurface,
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                ),
+                // 우측 액션이 헤더 폭을 넘으면 가로 스크롤되도록 감싼다(모바일 대응).
+                //
+                // Row의 비-flex 자식은 주축 제약이 무한이어서 스크롤 뷰가 내용 폭을
+                // 그대로 가져간다. 액션이 늘어나면 Expanded가 0이 되고도 헤더를
+                // 넘치므로, 헤더 안쪽 폭을 상한으로 걸어 넘침 대신 스크롤로 흐르게 한다.
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: actionsMaxWidth),
+                  child: _HeaderActions(
+                    children: [
+                      if (!items.contains('retry')) ...[
                         TerminalTouchModeButton(
                           sessionId: session.id,
                           enabled: session.status == SessionStatus.connected,
-                          iconSize: 18,
+                          iconSize: iconSize,
                         ),
                         TerminalGuiModeButton(
                           sessionId: session.id,
-                          iconSize: 18,
+                          iconSize: iconSize,
                         ),
                       ],
-                      ?headerItem(token),
+                      for (final token in items) ...[
+                        if (token == 'retry') ...[
+                          TerminalTouchModeButton(
+                            sessionId: session.id,
+                            enabled: session.status == SessionStatus.connected,
+                            iconSize: iconSize,
+                          ),
+                          TerminalGuiModeButton(
+                            sessionId: session.id,
+                            iconSize: iconSize,
+                          ),
+                        ],
+                        ?headerItem(token),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
-              ),
-            ],
-          );
-        },
+              ],
+            );
+          },
+        ),
       ),
     );
   }
@@ -3770,7 +4403,7 @@ class _SessionStatusLineState extends State<_SessionStatusLine> {
       case SessionStatus.connecting:
         return '연결 중…';
       case SessionStatus.disconnected:
-        return '연결 종료됨';
+        return widget.session.resumePending ? '연결 대기' : '연결 종료됨';
       case SessionStatus.error:
         return '연결 오류';
       case SessionStatus.connected:
@@ -3986,3 +4619,5 @@ class _TerminalCellGrid {
   final Offset Function(CellOffset cell) globalOf;
   final Offset Function(CellOffset cell) localOf;
 }
+
+enum _HangulTransition { update, finished, newContext }

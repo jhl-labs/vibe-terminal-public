@@ -134,8 +134,18 @@ class _MemoPanelState extends ConsumerState<MemoPanel>
         _controller.text != before) {
       return;
     }
+    final body = memo?.body ?? '';
     setState(() {
-      _controller.text = memo?.body ?? '';
+      // 내용이 같으면 건드리지 않는다. text를 다시 넣으면 커서가 사라진다.
+      if (body != _controller.text) {
+        final offset = _controller.selection.baseOffset;
+        _controller.value = TextEditingValue(
+          text: body,
+          selection: TextSelection.collapsed(
+            offset: offset < 0 ? body.length : offset.clamp(0, body.length),
+          ),
+        );
+      }
       _updatedAt = memo?.updatedAt;
     });
   }
@@ -241,7 +251,9 @@ class _MemoPanelState extends ConsumerState<MemoPanel>
         hostId,
         _controller.text,
         DateTime.now(),
-        label: label.trim().isEmpty ? null : label.trim(),
+        // 라벨 없는 버전은 자동 저장으로 취급되어 10분 안의 다음 자동 저장이
+        // 덮어쓴다. 직접 저장한 버전은 늘 라벨을 붙여 남긴다.
+        label: label.trim().isEmpty ? '수동 저장' : label.trim(),
       );
     } catch (e) {
       if (!mounted) return;
@@ -251,7 +263,13 @@ class _MemoPanelState extends ConsumerState<MemoPanel>
       return;
     }
     if (!mounted) return;
-    if (_history != null) _openHistory(hostId);
+    if (_history != null) {
+      _openHistory(hostId);
+    } else {
+      ScaffoldMessenger.maybeOf(
+        context,
+      )?.showSnackBar(const SnackBar(content: Text('버전을 저장했습니다')));
+    }
   }
 
   /// 선택한 버전으로 본문을 되돌린다. 되돌리기 직전 본문은 라벨을 붙여
@@ -278,7 +296,36 @@ class _MemoPanelState extends ConsumerState<MemoPanel>
   }
 
   Future<void> _deleteVersion(String hostId, MemoVersion v) async {
-    await _repo?.deleteVersion(v.id);
+    // 라벨을 붙여 남긴 버전은 실수로 지우지 않게 한 번 묻는다.
+    if (v.label != null) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('버전 삭제'),
+          content: Text('"${v.label}" 버전을 삭제할까요? 되돌릴 수 없습니다.'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('취소'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('삭제'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+    try {
+      await _repo?.deleteVersion(v.id);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.maybeOf(
+        context,
+      )?.showSnackBar(SnackBar(content: Text('버전을 삭제하지 못했습니다: $e')));
+      return;
+    }
     if (mounted) _openHistory(hostId);
   }
 
@@ -302,7 +349,7 @@ class _MemoPanelState extends ConsumerState<MemoPanel>
     ) {
       final hostId = _loadedHostId;
       if (hostId != null) unawaited(_reloadAfterSync(hostId));
-      _refreshList();
+      if (mounted) setState(_refreshList);
     });
     // 활성 세션/host 변화에 반응.
     final sessions = ref.watch(sessionManagerProvider);

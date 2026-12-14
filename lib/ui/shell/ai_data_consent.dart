@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-
 import '../../settings/app_settings.dart';
 import '../../ai/ai_consent_store.dart';
 export '../../ai/ai_consent_store.dart';
@@ -56,8 +55,9 @@ class AiDataConsent {
         content: SingleChildScrollView(
           child: Text(
             '수신 서비스: $recipient\n\n'
-            '답변 생성을 위해 질문·대화 기록과 터미널 화면의 명령, 서버 응답, '
+            '답변 생성을 위해 질문·대화 기록(같은 세션의 최근 CLI 입출력 포함), 답변 제안 요청 시 입력 초안, 설정한 페르소나 이름·지시문과 터미널 화면의 명령, 서버 응답, '
             '호스트 정보 및 로그 내용이 선택한 AI 서비스로 전송됩니다. '
+            '터미널 대화의 진행 요약을 사용하면 진행 중인 작업 내역이 자동으로 전송됩니다. 페르소나 설정에서 요약을 끌 수 있습니다. '
             '로그 포함을 끈 경우에도 AI가 이전 내역을 요청하면 세션 로그가 '
             '추가 전송될 수 있습니다.\n\n'
             '붙여넣은 파일 내용, 비밀번호, API 키 등 민감한 정보가 포함될 수 '

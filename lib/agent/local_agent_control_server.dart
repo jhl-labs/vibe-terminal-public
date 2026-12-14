@@ -247,6 +247,8 @@ class LocalAgentControlServer {
     'connected': session.isConnected,
     'status': status(session.id),
     'connectionToken': _connectionToken(session),
+    if (session is SessionContextPort)
+      ...(session as SessionContextPort).context,
   };
 
   SessionPort _resolve(Map<String, Object?> parameters) {
@@ -275,6 +277,7 @@ class LocalAgentControlServer {
         'methods': [
           'sessions.list',
           'screen.read',
+          'conversation.read',
           'input.send',
           'agent.spawn',
           'status.wait',
@@ -333,6 +336,15 @@ class LocalAgentControlServer {
         'text': text.length > 65536
             ? text.substring(text.length - 65536)
             : text,
+      };
+    }
+    if (method == 'conversation.read') {
+      final rawLimit = parameters['limit'];
+      final limit = rawLimit is int ? rawLimit.clamp(1, 100) : 40;
+      return {
+        'entries': session is SessionConversationPort
+            ? (session as SessionConversationPort).conversation(limit: limit)
+            : const <Map<String, Object?>>[],
       };
     }
     if (method == 'status.wait') {

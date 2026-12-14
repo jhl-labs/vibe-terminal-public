@@ -6,12 +6,16 @@
 class TerminalScreenDelta {
   const TerminalScreenDelta._();
 
-  static String compute(String before, String after) {
+  static String compute(
+    String before,
+    String after, {
+    bool describeEmpty = true,
+  }) {
     final previous = _lines(before);
     final current = _lines(after);
 
-    if (_same(previous, current)) return '(변화 없음)';
-    if (current.isEmpty) return '(화면이 비워짐)';
+    if (_same(previous, current)) return describeEmpty ? '(변화 없음)' : '';
+    if (current.isEmpty) return describeEmpty ? '(화면이 비워짐)' : '';
     if (previous.isEmpty) return current.join('\n').trim();
 
     final overlap = _suffixPrefixOverlap(previous, current);
@@ -21,7 +25,7 @@ class TerminalScreenDelta {
     }
 
     final added = _addedLinesFromLcs(previous, current);
-    if (added.isEmpty) return '(화면이 갱신됨)';
+    if (added.isEmpty) return describeEmpty ? '(화면이 갱신됨)' : '';
     return added.join('\n').trim();
   }
 

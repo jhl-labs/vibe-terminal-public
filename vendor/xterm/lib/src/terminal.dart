@@ -318,6 +318,14 @@ class Terminal with Observable implements TerminalState, EscapeHandler {
     onOutput?.call(text);
   }
 
+  /// Reports a focus change of the terminal view to the underlying program
+  /// (`CSI I` / `CSI O`). Does nothing unless the program enabled focus
+  /// reporting (DECSET 1004, [reportFocusMode]).
+  void focusInput(bool focused) {
+    if (!_reportFocusMode) return;
+    onOutput?.call(focused ? '\x1b[I' : '\x1b[O');
+  }
+
   /// Similar to [textInput], except that when the program tells the terminal
   /// that it supports [bracketedPasteMode], the text is wrapped in escape
   /// sequences to indicate that it is a paste operation. Prefer this method

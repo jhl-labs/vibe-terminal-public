@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../app/theme.dart';
 import '../../session/session.dart';
 import '../terminal/action_bar_catalog.dart';
 import '../terminal/gui/terminal_gui_mode.dart';
@@ -9,6 +10,7 @@ import 'panes/pane_activity_frame.dart';
 import 'panes/pane_geometry.dart';
 import 'panes/pane_divider_handle.dart';
 import 'panes/pane_preset_icon.dart';
+import 'shell_tooltip.dart';
 
 /// 칸 헤더에 아이콘으로 바로 노출하는 터미널 액션. 나머지 액션은 ⋮ 메뉴로 간다.
 const _kHeaderIconActions = ['retry', 'repaint'];
@@ -78,8 +80,10 @@ class SessionPaneDeckState extends State<SessionPaneDeck> {
   List<SessionInfo> get _groupSessions =>
       widget.sessions.where((s) => s.groupId == widget.groupId).toList();
   List<String> get _ids => _groupSessions.map((s) => s.id).toList();
+  static const _paneHeaderHeight = 30.0;
+
   PaneGeometryResolver get _resolver =>
-      PaneGeometryResolver(minimum: widget.minimumPaneSize);
+      PaneGeometryResolver(minimum: widget.minimumPaneSize, gap: 4);
   bool get _isZoomed => _zoomed.contains(widget.groupId);
 
   /// deck 내부 표시 상태(확대 여부, 캔버스 크기) 변경 알림. 우측 "화면 분할
@@ -464,6 +468,13 @@ class SessionPaneDeckState extends State<SessionPaneDeck> {
       },
       child: TextButton(
         onPressed: () => _pickSession(pane.id),
+        style: TextButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          minimumSize: const Size(0, 28),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          visualDensity: VisualDensity.compact,
+          textStyle: const TextStyle(fontSize: 12.5),
+        ),
         child: Align(
           alignment: Alignment.centerLeft,
           child: Text(
@@ -480,69 +491,72 @@ class SessionPaneDeckState extends State<SessionPaneDeck> {
       label: label,
       child: Material(
         color: active ? const Color(0xff183b3a) : const Color(0xff182332),
-        child: SizedBox(
-          height: 44,
-          child: Row(
-            children: [
-              Padding(
-                padding: const EdgeInsets.only(left: 8),
-                child: Tooltip(
-                  message: status,
-                  child: Icon(
-                    Icons.circle,
-                    size: 8,
-                    color: session?.status == SessionStatus.connected
-                        ? Colors.tealAccent
-                        : Colors.orangeAccent,
+        child: IconButtonTheme(
+          data: compactPaneIconButtons,
+          child: SizedBox(
+            height: _paneHeaderHeight,
+            child: Row(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(left: 8),
+                  child: ShellTooltip(
+                    message: status,
+                    child: Icon(
+                      Icons.circle,
+                      size: 8,
+                      color: session?.status == SessionStatus.connected
+                          ? Colors.tealAccent
+                          : Colors.orangeAccent,
+                    ),
                   ),
                 ),
-              ),
-              Expanded(
-                child: session == null
-                    ? name
-                    : _sessionDraggable(session, title, name),
-              ),
-              if (session != null && actions.containsKey('terminalGui')) ...[
-                TerminalTouchModeButton(
-                  sessionId: session.id,
-                  enabled: session.status == SessionStatus.connected,
-                  onActivate: () => _focus(pane.id),
+                Expanded(
+                  child: session == null
+                      ? name
+                      : _sessionDraggable(session, title, name),
                 ),
-                TerminalGuiModeButton(
-                  sessionId: session.id,
-                  onActivate: () => _focus(pane.id),
+                if (session != null && actions.containsKey('terminalGui')) ...[
+                  TerminalTouchModeButton(
+                    sessionId: session.id,
+                    enabled: session.status == SessionStatus.connected,
+                    onActivate: () => _focus(pane.id),
+                  ),
+                  TerminalGuiModeButton(
+                    sessionId: session.id,
+                    onActivate: () => _focus(pane.id),
+                  ),
+                ],
+                for (final token in _kHeaderIconActions)
+                  if (actions[token] case final callback?)
+                    if (resolveHeaderToken(token) case final def?)
+                      IconButton(
+                        key: ValueKey('pane-$token-${pane.id}'),
+                        tooltip: def.label,
+                        icon: Icon(def.icon),
+                        onPressed: () {
+                          _focus(pane.id);
+                          callback();
+                        },
+                      ),
+                IconButton(
+                  key: ValueKey('pane-zoom-${pane.id}'),
+                  tooltip: _isZoomed ? '분할로 돌아가기' : '이 칸 확대',
+                  icon: Icon(
+                    _isZoomed ? Icons.fullscreen_exit : Icons.fullscreen,
+                  ),
+                  onPressed: () {
+                    _focus(pane.id);
+                    toggleZoom();
+                  },
+                ),
+                IconButton(
+                  key: ValueKey('pane-menu-${pane.id}'),
+                  tooltip: '더보기',
+                  icon: const Icon(Icons.more_vert),
+                  onPressed: () => _paneMenu(pane.id, actions),
                 ),
               ],
-              for (final token in _kHeaderIconActions)
-                if (actions[token] case final callback?)
-                  if (resolveHeaderToken(token) case final def?)
-                    IconButton(
-                      key: ValueKey('pane-$token-${pane.id}'),
-                      tooltip: def.label,
-                      icon: Icon(def.icon),
-                      onPressed: () {
-                        _focus(pane.id);
-                        callback();
-                      },
-                    ),
-              IconButton(
-                key: ValueKey('pane-zoom-${pane.id}'),
-                tooltip: _isZoomed ? '분할로 돌아가기' : '이 칸 확대',
-                icon: Icon(
-                  _isZoomed ? Icons.fullscreen_exit : Icons.fullscreen,
-                ),
-                onPressed: () {
-                  _focus(pane.id);
-                  toggleZoom();
-                },
-              ),
-              IconButton(
-                key: ValueKey('pane-menu-${pane.id}'),
-                tooltip: '더보기',
-                icon: const Icon(Icons.more_vert),
-                onPressed: () => _paneMenu(pane.id, actions),
-              ),
-            ],
+            ),
           ),
         ),
       ),
@@ -711,15 +725,21 @@ class SessionPaneDeckState extends State<SessionPaneDeck> {
       if (next != null) _commit(next);
     }
 
-    // 터치는 손가락 폭만큼 히트 영역을 넓힌다. 칸 사이 간격(8)보다 훨씬 넓어
+    // 터치는 손가락 폭만큼 히트 영역을 넓힌다. 칸 사이 간격보다 훨씬 넓어
     // 터미널 가장자리를 조금 덮지만, 그 자리는 여백이라 입력을 가로채지 않는다.
+    // 세로 경계는 칸 머리줄 아래부터 잡아 머리줄 끝 버튼을 덮지 않는다.
     const touchHit = 36.0;
+    final headerInset = context.isCompact ? 0.0 : _paneHeaderHeight;
     final rect = _touch
         ? (horizontal
-              ? Rect.fromCenter(
-                  center: divider.rect.center,
-                  width: touchHit,
-                  height: divider.rect.height,
+              ? Rect.fromLTWH(
+                  divider.rect.center.dx - touchHit / 2,
+                  divider.rect.top + headerInset,
+                  touchHit,
+                  (divider.rect.height - headerInset).clamp(
+                    0.0,
+                    double.infinity,
+                  ),
                 )
               : Rect.fromCenter(
                   center: divider.rect.center,

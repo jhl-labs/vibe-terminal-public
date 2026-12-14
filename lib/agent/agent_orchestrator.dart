@@ -4,6 +4,7 @@ import 'package:clock/clock.dart';
 
 import '../core/korean_particle.dart';
 import '../ai/ai_chat_service.dart';
+import '../ai/secret_masker.dart';
 import 'agent_capability_classifier.dart';
 import 'agent_mailbox.dart';
 import 'agent_models.dart';
@@ -1184,7 +1185,7 @@ class AgentOrchestrator {
           _now(),
           sessionId: id,
           sessionName: session.displayName,
-          delta: snapshot,
+          delta: maskTerminalSecrets(snapshot),
           quiescent:
               session.isConnected &&
               !stillWorking &&
@@ -1790,7 +1791,7 @@ class AgentOrchestrator {
         _now(),
         sessionId: sessionId,
         sessionName: pending.sessionName,
-        delta: delta,
+        delta: maskTerminalSecrets(delta),
         quiescent: quiescentForHandoff,
       ),
     );
@@ -2371,7 +2372,7 @@ class AgentOrchestrator {
                 _now(),
                 sessionId: id,
                 sessionName: session.displayName,
-                delta: screen,
+                delta: maskTerminalSecrets(screen),
                 quiescent:
                     !session.isBusy &&
                     (_tasks[id]?.phase == SessionTaskPhase.done ||
@@ -2389,7 +2390,7 @@ class AgentOrchestrator {
               _now(),
               sessionId: id,
               sessionName: session.displayName,
-              delta: screen,
+              delta: maskTerminalSecrets(screen),
               quiescent: false,
               isSnapshot: true,
             ),

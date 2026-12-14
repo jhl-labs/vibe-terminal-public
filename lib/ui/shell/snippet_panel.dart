@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:xterm/xterm.dart' show TerminalKey;
 
 import '../../app/theme.dart';
 import '../../data/models/snippet.dart';
@@ -51,9 +52,11 @@ class _SnippetPanelState extends ConsumerState<SnippetPanel> {
       if (values == null) return; // 취소
       body = PlaceholderParser.substitute(body, values);
     }
-    active.engine.terminal.textInput(
-      mode == SnippetRunMode.run ? '$body\n' : body,
-    );
+    // 붙여넣기는 터미널의 붙여넣기 경로로 보낸다. 여러 줄 스니펫이 줄마다
+    // 바로 실행되지 않고(bracketed paste) 줄 끝도 Enter와 같게 맞춘다.
+    final terminal = active.engine.terminal;
+    terminal.paste(body);
+    if (mode == SnippetRunMode.run) terminal.keyInput(TerminalKey.enter);
   }
 
   Future<void> _edit(Snippet? existing) async {
@@ -177,39 +180,40 @@ class _SnippetPanelState extends ConsumerState<SnippetPanel> {
   }
 
   Future<void> _delete(Snippet s) async {
+    // 되돌리기 스낵바는 패널을 닫은 뒤에도 남는다. 그때는 ref를 쓸 수 없으므로
+    // 필요한 것을 미리 잡아 둔다.
+    final repo = ref.read(snippetRepositoryProvider);
+    final container = ProviderScope.containerOf(context, listen: false);
+    final messenger = ScaffoldMessenger.of(context);
     try {
-      await ref.read(snippetRepositoryProvider).delete(s.id);
+      await repo.delete(s.id);
     } catch (e) {
       _showError('삭제 실패', e);
       return;
     }
-    ref.invalidate(snippetListProvider);
-    if (!mounted) return;
-    ScaffoldMessenger.of(context)
+    container.invalidate(snippetListProvider);
+    messenger
       ..clearSnackBars()
       ..showSnackBar(
         SnackBar(
           content: const Text('스니펫을 삭제했습니다'),
           action: SnackBarAction(
             label: '되돌리기',
-            onPressed: () => unawaited(_restoreDeleted(s)),
+            onPressed: () async {
+              try {
+                await repo.upsert(s);
+              } catch (e) {
+                messenger.showSnackBar(SnackBar(content: Text('복원 실패: $e')));
+                return;
+              }
+              container.invalidate(snippetListProvider);
+              messenger.showSnackBar(
+                const SnackBar(content: Text('스니펫을 복원했습니다')),
+              );
+            },
           ),
         ),
       );
-  }
-
-  Future<void> _restoreDeleted(Snippet s) async {
-    try {
-      await ref.read(snippetRepositoryProvider).upsert(s);
-    } catch (e) {
-      _showError('복원 실패', e);
-      return;
-    }
-    ref.invalidate(snippetListProvider);
-    if (!mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('스니펫을 복원했습니다')));
   }
 
   /// [s]와 [neighbour]의 sortOrder를 맞바꿔 목록에서 한 칸 이동한다.
@@ -750,10 +754,19 @@ class _SnippetTile extends StatelessWidget {
                                 ),
                               ),
                             ),
-                            const Icon(
-                              Icons.play_arrow,
-                              size: 17,
-                              color: VibeColors.accent,
+                            // 누르면 바로 실행되는지 붙여넣기만 하는지 구분한다.
+                            Tooltip(
+                              message:
+                                  snippet.defaultRunMode == SnippetRunMode.run
+                                  ? '누르면 바로 실행'
+                                  : '누르면 붙여넣기',
+                              child: Icon(
+                                snippet.defaultRunMode == SnippetRunMode.run
+                                    ? Icons.play_arrow
+                                    : Icons.content_paste_go,
+                                size: 17,
+                                color: VibeColors.accent,
+                              ),
                             ),
                           ],
                         ),

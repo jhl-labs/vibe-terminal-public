@@ -5,12 +5,13 @@ import 'terminal_interaction.dart';
 
 /// Human actions use the existing terminal transport and require live redraws.
 class TerminalInteractionController extends ChangeNotifier {
-  TerminalInteractionController(this.terminal, {this.title}) {
+  TerminalInteractionController(this.terminal, {this.title, this.canSend}) {
     terminal.addListener(_changed);
     refresh();
   }
   final Terminal terminal;
   final String Function()? title;
+  final bool Function()? canSend;
   TerminalInteraction? prompt;
   bool busy = false;
   String? error;
@@ -59,6 +60,7 @@ class TerminalInteractionController extends ChangeNotifier {
   bool _valid(TerminalInteraction expected, int generation) =>
       !_disposed &&
       _enabled &&
+      canSend?.call() != false &&
       generation == _generation &&
       _capture()?.identity == expected.identity;
 
@@ -89,6 +91,7 @@ class TerminalInteractionController extends ChangeNotifier {
     Future<void> Function(int generation) action,
   ) async {
     if (busy ||
+        canSend?.call() == false ||
         !_enabled ||
         _disposed ||
         !identical(prompt, expected) ||
@@ -121,6 +124,7 @@ class TerminalInteractionController extends ChangeNotifier {
     bool ctrl = false,
     bool Function(TerminalInteraction?)? changed,
   }) async {
+    if (canSend?.call() == false) throw StateError('대상 세션을 다시 확인하세요.');
     final updates = _updates;
     final encoded = terminal.keyInput(key, shift: shift, ctrl: ctrl);
     if (!encoded) {

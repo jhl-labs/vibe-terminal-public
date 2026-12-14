@@ -57,7 +57,12 @@ class TerminalEngine {
   /// 터미널에서 세션 핸들로 전송되는 입력.
   ValueChanged<String>? onInput;
 
+  // 터미널/GUI/패널의 제출을 같은 경계에서 관찰한다. 장치 응답과 재생은 제외한다.
+  final _userInput = StreamController<String>.broadcast(sync: true);
+  Stream<String> get userInput => _userInput.stream;
+
   StreamSubscription<dynamic>? _outputSub;
+  StreamSubscription<dynamic>? _pausedForFlush;
   bool _replaying = false;
   bool _applyingOutput = false;
   bool _remoteQueries = false;
@@ -111,6 +116,7 @@ class TerminalEngine {
     final isReattach = _handle != null;
     _resizeDispatcher?.dispose();
     _outputSub?.cancel();
+    _pausedForFlush = null;
     // 이전 세션의 미flush 청크는 아래에서 화면을 지우므로 버린다.
     _outputFlush.cancel();
     _pendingOutput.clear();
@@ -123,6 +129,8 @@ class TerminalEngine {
     _remoteQueries =
         handle is TerminalReplaySessionHandle && handle.handlesTerminalQueries;
     if (isReattach) {
+      _title = null;
+      terminal.setReportFocusMode(false);
       // SSH 자동 재연결처럼 새 PTY가 같은 TerminalEngine에 붙을 때, 이전
       // 커서 위치와 스크롤백이 남으면 새 로그인 출력이 과거 화면 위에 덮인다.
       terminal.write(_clearSessionScreen);
@@ -144,9 +152,17 @@ class TerminalEngine {
       }
       _pendingOutput.add(data);
       _pendingOutputCharacters += data.length;
-      // 대량 출력은 프레임을 기다리지 않고 바로 반영해 메모리에 쌓지 않는다.
+      // 여러 세션이 한꺼번에 큰 청크를 받더라도 이벤트 하나에서 전부 파싱하지
+      // 않는다. 자기 차례가 올 때까지 이 스트림만 멈춰 버퍼 크기와 순서를 지킨다.
       if (_pendingOutputCharacters >= _largeOutputFlushCharacters) {
-        _flushPendingOutput();
+        final subscription = _outputSub;
+        if (hasVisibleView || subscription == null) {
+          _flushPendingOutput();
+        } else if (_pausedForFlush == null) {
+          _pausedForFlush = subscription;
+          subscription.pause();
+          _outputFlush.requestBackgroundNow();
+        }
         return;
       }
       _outputFlush.request(frame: hasVisibleView);
@@ -237,8 +253,12 @@ class TerminalEngine {
     terminal.onOutput = (String data) {
       if (_replaying || (_remoteQueries && _applyingOutput)) return;
       final corrected = _correctCursorReport(data);
-      onInput?.call(corrected);
       handle.write(utf8.encode(corrected));
+      // 부가 상태 추적이 늦거나 예외를 내더라도 이미 확정한 입력은 전송한다.
+      onInput?.call(corrected);
+      if (!_applyingOutput && !_userInput.isClosed && _userInput.hasListener) {
+        _userInput.add(corrected);
+      }
     };
 
     // 터미널 리사이즈 → 서버 (pixelWidth/pixelHeight 무시)
@@ -272,11 +292,14 @@ class TerminalEngine {
     final data = _pendingOutput.join();
     _pendingOutput.clear();
     _pendingOutputCharacters = 0;
+    final paused = _pausedForFlush;
+    _pausedForFlush = null;
     _applyingOutput = true;
     try {
       terminal.write(data);
     } finally {
       _applyingOutput = false;
+      if (paused != null && identical(paused, _outputSub)) paused.resume();
     }
     onOutputActivity?.call();
   }
@@ -286,7 +309,9 @@ class TerminalEngine {
     _resizeDispatcher?.dispose();
     _outputFlush.cancel();
     _outputSub?.cancel();
+    _pausedForFlush = null;
     _handle?.close();
+    unawaited(_userInput.close());
   }
 
   /// AI 패널에 넘길 최근 터미널 텍스트.
@@ -301,7 +326,7 @@ class TerminalEngine {
     // 단, 위젯 build/layout/paint(persistentCallbacks) 도중에는 flush하면
     // terminal.write→notifyListeners가 아직 레이아웃되지 않은 RenderTerminal의
     // size를 읽어 assert가 터진다(AiChatPanel.build가 recentPlainText를 호출하는
-    // 경로). 그 단계에서는 flush를 건너뛰고, 최신 출력은 다음 정상 flush(≤16ms)에
+    // 경로). 그 단계에서는 flush를 건너뛰고, 최신 출력은 다음 정상 flush에
     // 맡긴다 — AI 컨텍스트·복원 스냅샷엔 그 정도 지연이 무의미하다.
     if (SchedulerBinding.instance.schedulerPhase !=
         SchedulerPhase.persistentCallbacks) {

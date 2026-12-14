@@ -14,6 +14,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../agent/agent_schedule.dart';
 import '../../agent/agent_attention.dart';
 import '../../session/session.dart';
+import '../../session/session_persona.dart';
 import '../../session/session_activity.dart';
 import '../../session/session_attention.dart';
 import '../../state/providers.dart';
@@ -168,11 +169,13 @@ class AiChatRoutineRunner {
             maxLines: settings.maxContextLines,
           ),
           messages: requestMessages,
+          additionalSystemPrompt: withPersona(session.persona, null),
         );
       }
       chat.add(
         AiChatMessage(
           role: AiChatRole.assistant,
+          authorLabel: session.persona?.label,
           content: reply,
           createdAt: clock.now(),
           contextNote: note,
